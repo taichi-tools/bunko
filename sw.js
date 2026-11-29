@@ -1,5 +1,5 @@
 // build.py が作るファイル。直接書き換えない。
-const CACHE = "bunko-83c7f3033834";
+const CACHE = "bunko-a178c92ec9d7";
 const FILES = [
   "index.html",
   "app.js",
