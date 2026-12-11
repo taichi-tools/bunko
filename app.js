@@ -1,7 +1,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "0.11.3";
+  var APP_VERSION = "0.11.4";
   var INDEX_VERSION = 2;          // 索引の作り方を変えたら上げる(古い索引は作り直す)
   var MAX_HITS = 1000;
 
@@ -900,7 +900,6 @@
         currentDoc = doc;
         pageAnchor = Math.min(Math.max(1, meta.lastPage || 1), doc.numPages);
         updateSpreadUi();
-        if(isSpread()) pageAnchor = spreadAnchor(pageAnchor);
         resetZoom();
         renderPages();
       }).catch(function(err){
@@ -920,6 +919,8 @@
     detailTasks.forEach(function(t){ try{ t.cancel(); }catch(e){} });
     detailTasks = [];
     renderInfo = null; gesture = null;
+    lastRenderW = 0; lastRenderH = 0; pendingResize = false;
+    clearTimeout(resizeTimer); resizeTimer = null;
     if(currentDoc){ currentDoc.destroy(); currentDoc = null; }
     currentBook = null; currentIndex = null; indexPromise = null; outlinePromise = null;
     clearHits();
@@ -938,9 +939,11 @@
     return (p % 2 === 1) ? p : p - 1;
   }
   function pagesShown(anchor, numPages){
-    if(!isSpread() || (spreadCover && anchor <= 1)) return [anchor];
-    var arr = [anchor];
-    if(anchor + 1 <= numPages) arr.push(anchor + 1);
+    if(!isSpread()) return [anchor];
+    var left = spreadAnchor(anchor);
+    if(spreadCover && left <= 1) return [1];
+    var arr = [left];
+    if(left + 1 <= numPages) arr.push(left + 1);
     return arr;
   }
 
@@ -960,6 +963,8 @@
     // 余白は付けず、画面いっぱいまで使う
     var containerW = pageArea.clientWidth;
     var containerH = pageArea.clientHeight;
+    lastRenderW = containerW;
+    lastRenderH = containerH;
     var count = pages.length, gap = 2;   // 見開きの2ページの間の線の太さ(index.html の .page-wrap の gap と同じにする)
     var dpr = window.devicePixelRatio || 1;
     var z = zoom;
@@ -968,8 +973,8 @@
     if(selectMode){ restoreSel = pendingSel || saveSelection(); pendingSel = null; }
     var textJobs = [];
 
-    if(!sliderDrag || !sliderDrag.active) sliderSet(pageAnchor, numPages);
-    pageIndicator.textContent = (pages.length === 2 ? pages[0] + "–" + pages[1] : pageAnchor) + " / " + numPages;
+    if(!sliderDrag || !sliderDrag.active) sliderSet(pages[0], numPages);
+    pageIndicator.textContent = (pages.length === 2 ? pages[0] + "–" + pages[1] : pages[0]) + " / " + numPages;
     saveProgress();
 
     Promise.all(pages.map(function(p){ return doc.getPage(p); })).then(function(pageObjs){
@@ -1107,7 +1112,7 @@
   function goTo(p){
     if(!currentDoc) return;
     p = Math.min(Math.max(1, p), currentDoc.numPages);
-    pageAnchor = isSpread() ? spreadAnchor(p) : p;
+    pageAnchor = p;
     resetZoom();
     renderPages();
   }
@@ -1115,14 +1120,21 @@
     if(!currentDoc) return;
     var n = currentDoc.numPages;
     if(!isSpread()) goTo(pageAnchor + 1);
-    else if(spreadCover && pageAnchor === 1) goTo(2);
-    else goTo(Math.min(n, pageAnchor + 2));
+    else {
+      var left = spreadAnchor(pageAnchor);
+      if(spreadCover && left === 1){ if(n >= 2) goTo(2); }
+      else if(left + 2 <= n) goTo(left + 2);
+    }
   }
   function goPrev(){
     if(!currentDoc) return;
     if(!isSpread()) goTo(pageAnchor - 1);
-    else if(spreadCover) goTo(pageAnchor <= 2 ? 1 : pageAnchor - 2);
-    else goTo(pageAnchor - 2);
+    else {
+      var left = spreadAnchor(pageAnchor);
+      if(left <= 1) return;
+      if(spreadCover) goTo(left <= 2 ? 1 : left - 2);
+      else goTo(Math.max(1, left - 2));
+    }
   }
   $("nav-next").addEventListener("click", goNext);
   $("nav-prev").addEventListener("click", goPrev);
@@ -1451,10 +1463,28 @@
     setUiHidden(!uiHidden);
   });
 
-  var resizeTimer = null;
+  var resizeTimer = null, lastRenderW = 0, lastRenderH = 0, pendingResize = false;
+  function applyResize(){
+    if(!currentDoc) return;
+    if(document.visibilityState === "hidden"){ pendingResize = true; return; }
+    var w = pageArea.clientWidth, h = pageArea.clientHeight;
+    if(w <= 0 || h <= 0) return;
+    pendingResize = false;
+    if(w === lastRenderW && h === lastRenderH){ updateSpreadUi(); return; }
+    updateSpreadUi();
+    resetZoom();
+    renderPages();
+  }
   window.addEventListener("resize", function(){
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(function(){ if(currentDoc){ updateSpreadUi(); pageAnchor = isSpread() ? spreadAnchor(pageAnchor) : pageAnchor; resetZoom(); renderPages(); } }, 150);
+    if(document.visibilityState === "hidden"){ pendingResize = true; return; }
+    resizeTimer = setTimeout(applyResize, 150);
+  });
+  document.addEventListener("visibilitychange", function(){
+    if(document.visibilityState === "visible" && pendingResize){
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(applyResize, 150);
+    }
   });
 
   /* ---------- 目次(PDFに埋め込まれたアウトライン) ---------- */
