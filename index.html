@@ -37,6 +37,8 @@
 
     --safe-top:env(safe-area-inset-top,0px);
     --safe-bottom:env(safe-area-inset-bottom,0px);
+    --safe-left:env(safe-area-inset-left,0px);
+    --safe-right:env(safe-area-inset-right,0px);
   }
   @media (prefers-color-scheme: dark){
     :root:not([data-theme="light"]){
@@ -60,11 +62,12 @@
   body{height:100%; margin:0; background:var(--bg-page); color:var(--ink); font-family:var(--font-sans); -webkit-font-smoothing:antialiased; overflow:hidden;}
   button{font-family:inherit;}
   #app{position:fixed; inset:0;}
-  .view{position:absolute; inset:var(--safe-top) 0 var(--safe-bottom) 0; display:none; flex-direction:column; background:var(--bg-page);}
+  .view{position:absolute; inset:var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left); display:none; flex-direction:column; background:var(--bg-page);}
   .view.active{display:flex;}
   /* ビューアは画面の下端(iPad のホームバーの場所)までページを出す。下のバーだけ、その分を内側に空ける */
-  #view-viewer{bottom:0;}
-  #view-viewer .viewer-footer{padding-bottom:var(--safe-bottom);}
+  #view-viewer{bottom:0; left:0; right:0;}
+  #view-viewer .viewer-header{padding-left:calc(8px + var(--safe-left)); padding-right:calc(8px + var(--safe-right));}
+  #view-viewer .viewer-footer{padding-bottom:var(--safe-bottom); padding-left:var(--safe-left); padding-right:var(--safe-right);}
 
   /* ---------- 本棚 ---------- */
   .lib-header{display:flex; align-items:center; justify-content:space-between; padding:18px 20px;}
@@ -114,8 +117,14 @@
   .viewer-title{flex:1; text-align:center; font-family:var(--font-serif); font-weight:700; font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:6px 8px; border-radius:6px; cursor:pointer;}
   .viewer-title:active{opacity:.6;}
   .viewer-actions{display:flex; gap:2px;}
+  @media (max-width: 480px){
+    #view-viewer .viewer-header{gap:2px; padding:8px calc(4px + var(--safe-right)) 8px calc(4px + var(--safe-left));}
+    .viewer-header .icon-btn{min-width:30px; padding:7px 4px; font-size:16px;}
+    .viewer-header .select-btn{font-size:11px; padding:7px 5px;}
+    .viewer-title{font-size:13px; padding:4px 4px;}
+  }
 
-  .page-area{flex:1; position:relative; overflow:hidden; background:var(--bg-page); display:flex; align-items:center; justify-content:center; touch-action:none;}
+  .page-area{flex:1; position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center; touch-action:none;}
   .page-area.zoomed .nav-zone{pointer-events:none;}
   /* 文字の選択モード */
   .select-btn{font-size:13px; font-weight:700; padding:9px 8px;}
@@ -160,7 +169,7 @@
   .viewer-footer.hidden-ui{transform:translateY(120%); opacity:0; pointer-events:none;}
 
   /* ---------- 検索 ---------- */
-  .overlay{position:fixed; inset:0; background:var(--bg-page); z-index:20; display:none; flex-direction:column; padding-top:var(--safe-top);}
+  .overlay{position:fixed; inset:0; background:var(--bg-page); z-index:20; display:none; flex-direction:column; padding:var(--safe-top) var(--safe-right) 0 var(--safe-left);}
   .overlay.active{display:flex;}
   .search-bar{display:flex; align-items:center; gap:8px; padding:12px 16px;}
   #search-input{flex:1; font-size:16px; padding:11px 13px; border-radius:8px; border:1px solid var(--border); background:var(--bg-elevated); color:var(--ink); font-family:var(--font-sans);}
@@ -185,7 +194,7 @@
   /* ---------- シート ---------- */
   .modal-back{position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:30; display:none; align-items:flex-end; justify-content:center;}
   .modal-back.active{display:flex;}
-  .modal-sheet{background:var(--bg-elevated); width:100%; max-width:480px; max-height:85vh; overflow-y:auto; border-radius:16px 16px 0 0; padding:20px 20px calc(20px + var(--safe-bottom)); box-shadow:0 -8px 30px rgba(0,0,0,0.3);}
+  .modal-sheet{background:var(--bg-elevated); width:100%; max-width:480px; max-height:85vh; max-height:85dvh; overflow-y:auto; border-radius:16px 16px 0 0; padding:20px 20px calc(20px + var(--safe-bottom)); box-shadow:0 -8px 30px rgba(0,0,0,0.3);}
   .modal-sheet h2{font-family:var(--font-serif); font-size:17px; margin:0 0 14px;}
   .modal-sheet input[type=text]{width:100%; padding:11px 12px; font-size:16px; border-radius:8px; border:1px solid var(--border); background:var(--bg-page); color:var(--ink); font-family:inherit; margin-bottom:14px;}
   .modal-row{display:flex; gap:10px;}
@@ -222,7 +231,7 @@
   #update-bar .update-x{border:none; background:none; color:inherit; font-size:16px; padding:4px 6px; cursor:pointer; opacity:.7;}
 
   .hidden-input{display:none;}
-  /* iPad のホーム画面アプリで、上端の文字がぼやける件の直し(2026-10-10。原因は Vault ビューアで特定。ツール開発/Knowledge/ios-pwa-status-bar-gap.md)。
+  /* iPad のホーム画面アプリで、上端の文字がぼやける件の対策。
      上端に、背景色のある「本物の要素」を、画面に固定して置くと、OS が上端の色を読み取り、ぼやけない(実験で確認: 高さ 12px で効き、2px で効かなかった。3〜11px は未確認。
      中身の下に敷いても、指の操作を受けなくても効く。疑似要素・2px・固定でない(貼り付き含む)ものは効かない)。 */
   #top-edge { position: fixed; top: 0; left: 0; right: 0; height: 16px; z-index: 0; pointer-events: none; background: var(--bg-page); }
@@ -289,7 +298,8 @@
       <ul class="toc-list" id="toc-list"></ul>
     </div>
 
-    <div class="overlay" id="search-overlay">      <div class="search-bar">
+    <div class="overlay" id="search-overlay">
+      <div class="search-bar">
         <button class="icon-btn" id="search-close">×</button>
         <input type="search" id="search-input" placeholder="このテキスト内を検索" enterkeyhint="search" autocomplete="off">
       </div>

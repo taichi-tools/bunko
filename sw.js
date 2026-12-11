@@ -1,5 +1,5 @@
 // build.py が作るファイル。直接書き換えない。
-const CACHE = "bunko-2d4d2ae988e7";
+const CACHE = "bunko-f76eb80c83de";
 const FILES = [
   "index.html",
   "app.js",
@@ -124,7 +124,6 @@ const FILES = [
   "lib/pdfjs/cmaps/KSCpc-EUC-H.bcmap",
   "lib/pdfjs/cmaps/KSCpc-EUC-V.bcmap",
   "lib/pdfjs/cmaps/Katakana.bcmap",
-  "lib/pdfjs/cmaps/LICENSE",
   "lib/pdfjs/cmaps/NWP-H.bcmap",
   "lib/pdfjs/cmaps/NWP-V.bcmap",
   "lib/pdfjs/cmaps/RKSJ-H.bcmap",
@@ -189,8 +188,6 @@ const FILES = [
   "lib/pdfjs/standard_fonts/FoxitSerifBoldItalic.pfb",
   "lib/pdfjs/standard_fonts/FoxitSerifItalic.pfb",
   "lib/pdfjs/standard_fonts/FoxitSymbol.pfb",
-  "lib/pdfjs/standard_fonts/LICENSE_FOXIT",
-  "lib/pdfjs/standard_fonts/LICENSE_LIBERATION",
   "lib/pdfjs/standard_fonts/LiberationSans-Bold.ttf",
   "lib/pdfjs/standard_fonts/LiberationSans-BoldItalic.ttf",
   "lib/pdfjs/standard_fonts/LiberationSans-Italic.ttf",
@@ -217,7 +214,9 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   // Android の共有メニューから受け取ったPDF(manifest の share_target)。
   // 受け取ったファイルをいったん入れ物「share-inbox」に置き、アプリを ?share=件数 で開き直す(アプリが取り出す)
-  if (req.method === "POST" && new URL(req.url).pathname.endsWith("/share-target")) {
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (req.method === "POST" && url.pathname.endsWith("/share-target")) {
     e.respondWith((async () => {
       const scope = self.registration.scope;
       let n = 0;
@@ -225,9 +224,10 @@ self.addEventListener("fetch", (e) => {
         const fd = await req.formData();
         const files = fd.getAll("file").filter((f) => f && typeof f !== "string" && f.size);
         const c = await caches.open("share-inbox");
-        for (const k of await c.keys()) await c.delete(k);
+        const batch = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
         for (const f of files) {
-          await c.put(new Request(scope + "shared/" + n), new Response(f, {headers: {"Content-Type": f.type || "application/pdf", "X-Name": encodeURIComponent(f.name || "shared.pdf")}}));
+          const key = scope + "shared/" + batch + "-" + String(n).padStart(4, "0");
+          await c.put(new Request(key), new Response(f, {headers: {"Content-Type": f.type || "application/pdf", "X-Name": encodeURIComponent(f.name || "shared.pdf")}}));
           n++;
         }
       } catch (err) { n = 0; }
@@ -236,10 +236,9 @@ self.addEventListener("fetch", (e) => {
     return;
   }
   if (req.method !== "GET") return;
-  if (new URL(req.url).origin !== self.location.origin) return;
   if (req.mode === "navigate") {
-    e.respondWith(caches.match("index.html").then((r) => r || fetch(req)));
+    e.respondWith(caches.match("index.html", {cacheName: CACHE}).then((r) => r || fetch(req)));
     return;
   }
-  e.respondWith(caches.match(req, {ignoreSearch: true}).then((r) => r || fetch(req)));
+  e.respondWith(caches.match(req, {cacheName: CACHE, ignoreSearch: true}).then((r) => r || fetch(req)));
 });

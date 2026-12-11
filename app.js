@@ -1,7 +1,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "0.11.4";
+  var APP_VERSION = "0.11.5";
   var INDEX_VERSION = 2;          // 索引の作り方を変えたら上げる(古い索引は作り直す)
   var MAX_HITS = 1000;
 
@@ -64,10 +64,16 @@
           var t = db.transaction(stores, mode);
           var result;
           var r = fn(t);
-          if(r) r.onsuccess = function(){ result = r.result; };
+          if(r){
+            var prev = r.onsuccess;
+            r.onsuccess = function(e){
+              result = r.result;
+              if(prev) prev.call(this, e);
+            };
+          }
           t.oncomplete = function(){ res(result); };
-          t.onerror = function(){ rej(t.error); };
-          t.onabort = function(){ rej(t.error); };
+          t.onerror = function(){ rej(t.error || new Error("Transaction error")); };
+          t.onabort = function(){ rej(t.error || new Error("Transaction aborted")); };
         });
       });
     }
@@ -105,7 +111,7 @@
   /* ---------- 小物 ---------- */
   function $(id){ return document.getElementById(id); }
   function escapeHtml(s){
-    return s.replace(/[&<>"']/g, function(c){
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){
       return ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c];
     });
   }
@@ -133,19 +139,26 @@
     el.querySelectorAll("canvas").forEach(function(c){ c.width = 0; c.height = 0; });
   }
 
-  var modalOpen = false;
+  var modalOpen = false, closeActiveModal = null;
   function showModal(html, wire){
+    if(closeActiveModal) closeActiveModal();
     var back = $("modal-back"), sheet = $("modal-sheet");
     sheet.innerHTML = html;
     back.classList.add("active");
     modalOpen = true;
+    var closed = false;
     function close(){
+      if(closed) return;
+      closed = true;
       back.classList.remove("active");
       back.removeEventListener("click", onBack);
       modalOpen = false;
+      if(closeActiveModal === close) closeActiveModal = null;
+      flushPendingResize();
     }
     function onBack(e){ if(e.target === back) close(); }
     back.addEventListener("click", onBack);
+    closeActiveModal = close;
     if(wire) wire(sheet, close);
     return close;
   }
@@ -215,9 +228,9 @@
     else handleBack();
   }
   function handleBack(){
-    if(modalOpen){ $("modal-back").classList.remove("active"); modalOpen = false; return; }
+    if(modalOpen){ if(closeActiveModal) closeActiveModal(); else { $("modal-back").classList.remove("active"); modalOpen = false; } return; }
     if($("search-overlay").classList.contains("active")){ closeSearchOverlay(); return; }
-    if($("toc-overlay").classList.contains("active")){ $("toc-overlay").classList.remove("active"); return; }
+    if($("toc-overlay").classList.contains("active")){ $("toc-overlay").classList.remove("active"); flushPendingResize(); return; }
     if($("view-viewer").classList.contains("active")) closeViewer();
   }
   window.addEventListener("popstate", handleBack);
@@ -252,7 +265,13 @@
         });
       }).then(function(blob){
         if(!blob) return;
-        return dbPut("covers", {id: b.id, blob: blob}).then(function(){ showCover(box, blob); });
+        return tx(["books","covers"], "readwrite", function(t){
+          var req = t.objectStore("books").get(b.id);
+          req.onsuccess = function(){
+            if(req.result) t.objectStore("covers").put({id: b.id, blob: blob});
+          };
+          return req;
+        }).then(function(exists){ if(exists) showCover(box, blob); });
       }).catch(function(err){ console.error(err); });
     });
   }
@@ -472,7 +491,7 @@
         shelf.appendChild(e2);
         e2.querySelector("#empty-clear-filter").addEventListener("click", function(){
           activeTags = [];
-          renderShelf();
+          renderShelf().catch(dbFail);
         });
         return;
       }
@@ -491,20 +510,22 @@
         if(covers[b.id]) showCover(box, covers[b.id]);
         else if(b.numPages) backfillCover(b, box);
         titles.push([el.querySelector(".book-title"), bookDisplayTitle(b)]);
-        var pressTimer = null, longPressed = false;
+        var pressTimer = null, longPressed = false, lastTouchAt = 0;
         function startPress(){
+          clearTimeout(pressTimer);
           longPressed = false;
           pressTimer = setTimeout(function(){ longPressed = true; openBookEditSheet(b.id); }, 500);
         }
         function cancelPress(){ clearTimeout(pressTimer); }
-        el.addEventListener("touchstart", startPress, {passive:true});
-        el.addEventListener("touchend", cancelPress);
+        el.addEventListener("touchstart", function(){ lastTouchAt = Date.now(); startPress(); }, {passive:true});
+        el.addEventListener("touchend", function(){ lastTouchAt = Date.now(); cancelPress(); });
         el.addEventListener("touchmove", cancelPress);
-        el.addEventListener("mousedown", startPress);
+        el.addEventListener("touchcancel", cancelPress);
+        el.addEventListener("mousedown", function(){ if(Date.now() - lastTouchAt < 700) return; startPress(); });
         el.addEventListener("mouseup", cancelPress);
         el.addEventListener("mouseleave", cancelPress);
         el.addEventListener("contextmenu", function(e){ e.preventDefault(); });
-        el.addEventListener("click", function(){ if(!longPressed) openBook(b.id); });
+        el.addEventListener("click", function(){ if(longPressed){ longPressed = false; return; } openBook(b.id); });
         shelf.appendChild(el);
       }
       if(shelfMode === "subject"){
@@ -600,7 +621,7 @@
       var b = allBooks.filter(function(x){ return x.id === bookId; })[0];
       if(!b) return;
       updateHiddenYear(allBooks);
-      var defaultShown = displayTitle(b.title);
+      var defaultShown = displayTitle(b.title || "");
       var initialName = (typeof b.displayName === "string" && b.displayName.trim()) ? b.displayName.trim() : defaultShown;
       var autoSub = subjectOf(b.title);
       var curSub = (typeof b.subject === "string" && b.subject.trim()) ? b.subject.trim() : "";
@@ -698,8 +719,8 @@
             var subVal = subSelect.value;
             if(subVal === "__new__"){
               subVal = subNew.value.trim();
-              if(!subVal){
-                toast("新しい科目名を入力してください");
+              if(!subVal || subVal === "__new__"){
+                toast(subVal === "__new__" ? "その科目名は使えません" : "新しい科目名を入力してください");
                 subNew.focus();
                 return;
               }
@@ -726,8 +747,8 @@
               });
             }).then(function(){
               close();
-              renderShelf();
               toast("保存しました");
+              return renderShelf();
             }).catch(dbFail);
           });
           sheet.querySelector("#be-delete").addEventListener("click", function(){
@@ -748,19 +769,28 @@
       '</div>',
       function(sheet, close){
         sheet.querySelector("#ms-cancel").addEventListener("click", close);
-        sheet.querySelector("#ms-del").addEventListener("click", function(){
+        var delBtn = sheet.querySelector("#ms-del");
+        delBtn.addEventListener("click", function(){
+          if(delBtn.disabled) return;
+          delBtn.disabled = true;
+          if(currentBook && currentBook.id === b.id){
+            clearTimeout(saveTimer); saveTimer = null;
+          }
           dbDeleteBook(b.id).then(function(){
             close();
             if(currentBook && currentBook.id === b.id){
-              clearTimeout(saveTimer); saveTimer = null;
               currentBook = null;
               if(opts && opts.fromViewer) uiBack();
               else closeViewer();
             } else {
-              renderShelf();
+              renderShelf().catch(dbFail);
             }
             toast("削除しました");
-          }).catch(function(err){ console.error(err); toast("削除できませんでした。アプリを閉じて開き直してください", 4500); });
+          }).catch(function(err){
+            delBtn.disabled = false;
+            console.error(err);
+            toast("削除できませんでした。アプリを閉じて開き直してください", 4500);
+          });
         });
       }
     );
@@ -772,30 +802,37 @@
     addFiles(files);
   });
   // PDFを本棚に足す。1冊だけのときは、足したあと(すでにあればその本を)開く(open が true のとき)
-  var lastBookId = null;
-  function addFiles(files, open){
-    if(files.length === 0) return Promise.resolve();
-    lastBookId = null;
-    toast("追加しています…", 60000);
-    var added = 0, skipped = 0, failed = 0;
-    var chain = Promise.resolve();
-    files.forEach(function(f){
-      chain = chain.then(function(){
-        return addBookFromFile(f).then(function(r){
-          if(r === "added") added++; else if(r === "dup") skipped++; else failed++;
+  var addQueue = Promise.resolve();
+  function addFiles(files, open, onDoneItem){
+    if(!files || files.length === 0) return Promise.resolve(0);
+    var run = addQueue.then(function(){
+      toast("追加しています…", 60000);
+      var added = 0, skipped = 0, failed = 0, lastId = null;
+      var chain = Promise.resolve();
+      files.forEach(function(entry){
+        var f = entry && entry.file ? entry.file : entry;
+        chain = chain.then(function(){
+          return addBookFromFile(f).then(function(r){
+            if(r.status === "added"){ added++; lastId = r.id; }
+            else if(r.status === "dup"){ skipped++; lastId = r.id; }
+            else failed++;
+            if(onDoneItem && (r.status !== "failed" || !r.retryable)) return onDoneItem(entry, r);
+          });
         });
       });
+      return chain.then(function(){ return renderShelf().catch(dbFail); }).then(function(){
+        var msg = [];
+        if(added) msg.push(added + "冊を追加しました");
+        if(skipped) msg.push(skipped + "冊はすでに本棚にあります");
+        if(failed) msg.push(failed + "冊は追加できませんでした");
+        toast(msg.join("／"), 3500);
+        if(added) requestPersist();
+        if(open && files.length === 1 && lastId) openBook(lastId);
+        return failed;
+      });
     });
-    return chain.then(renderShelf).then(function(){
-      var msg = [];
-      if(added) msg.push(added + "冊を追加しました");
-      if(skipped) msg.push(skipped + "冊はすでに本棚にあります");
-      if(failed) msg.push(failed + "冊は追加できませんでした");
-      toast(msg.join("／"), 3500);
-      if(added) requestPersist();
-      if(open && files.length === 1 && lastBookId) openBook(lastBookId);
-      return failed;
-    });
+    addQueue = run.catch(function(err){ dbFail(err); return files.length; });
+    return addQueue;
   }
 
   function addBookFromFile(file){
@@ -810,10 +847,11 @@
       return makeCover(doc).catch(function(err){ console.error(err); return null; }).then(function(blob){
         cover = blob;
         doc.destroy();
-        return dbAll("books");
-      }).then(function(books){
+        return Promise.all([dbAll("books"), fp ? dbGet("kv", "pending") : Promise.resolve(null)]);
+      }).then(function(res){
+        var books = res[0], pendRec = res[1];
         var same = fp ? books.filter(function(x){ return x.fingerprint === fp; })[0] : null;
-        if(same){ lastBookId = same.id; return "dup"; }
+        if(same) return {status: "dup", id: same.id};
         var title = file.name.replace(/\.pdf$/i, "");
         meta = {
           id: "b_" + Date.now() + "_" + Math.random().toString(36).slice(2,8),
@@ -821,18 +859,26 @@
           lastPage: 1, numPages: numPages, fingerprint: fp,
           size: buf.byteLength, color: hashIndex(title, 6)
         };
-        return applyPending(meta).then(function(){
-          return tx(["books","files","covers"], "readwrite", function(t){
-            t.objectStore("files").put({id: meta.id, data: buf});
-            t.objectStore("books").put(meta);
-            if(cover) t.objectStore("covers").put({id: meta.id, blob: cover});
-          });
-        }).then(function(){ lastBookId = meta.id; return "added"; });
+        var nextPend = null;
+        if(fp && pendRec && Array.isArray(pendRec.items)){
+          var m = pendRec.items.filter(function(x){ return x && x.fingerprint === fp; })[0];
+          if(m){
+            applyBackupFields(meta, m);
+            nextPend = {id: "pending", items: pendRec.items.filter(function(x){ return x !== m; })};
+          }
+        }
+        return tx(["books","files","covers","kv"], "readwrite", function(t){
+          t.objectStore("files").put({id: meta.id, data: buf});
+          t.objectStore("books").put(meta);
+          if(cover) t.objectStore("covers").put({id: meta.id, blob: cover});
+          if(nextPend) t.objectStore("kv").put(nextPend);
+        }).then(function(){ return {status: "added", id: meta.id}; });
       });
     }).catch(function(err){
       console.error(err);
-      if(err && err.name === "QuotaExceededError") toast("保存容量が足りません", 4000);
-      return "failed";
+      var retryable = !!(err && err.name === "QuotaExceededError");
+      if(retryable) toast("保存容量が足りません", 4000);
+      return {status: "failed", id: null, retryable: retryable};
     });
   }
 
@@ -872,10 +918,18 @@
   // 検索の状態
   var activeQuery = "", activeLabel = "", hits = [], hitCursor = -1;
 
+  var openSeq = 0;
   function openBook(id){
+    var myOpen = ++openSeq;
     Promise.all([dbGet("books", id), dbGet("files", id), dbGet("texts", id)]).then(function(r){
+      if(myOpen !== openSeq) return;
       var meta = r[0], file = r[1], texts = r[2];
       if(!meta) return;
+      cancelRenders();
+      clearTimeout(detailTimer);
+      detailTasks.forEach(function(t){ try{ t.cancel(); }catch(e){} });
+      detailTasks = [];
+      if(currentDoc){ currentDoc.destroy(); currentDoc = null; }
       currentBook = meta;
       currentBook.lastOpenedAt = Date.now();
       // 開けなかったときも、閉じるときに別の本のページ番号で上書きしないよう、この本の位置で初期化する
@@ -884,9 +938,13 @@
       indexPromise = null;
       outlinePromise = null;
       clearHits();
+      clearTimeout(searchTimer);
+      searchInput.value = ""; searchResults.innerHTML = ""; searchStatus.textContent = "";
+      tocList.innerHTML = ""; tocStatus.textContent = "";
       $("viewer-title").textContent = bookDisplayTitle(meta);
+      var wasViewer = $("view-viewer").classList.contains("active");
       showView("viewer");
-      pushUi("viewer");
+      if(!wasViewer) pushUi("viewer");
       pageWrap.classList.remove("show");
       releaseCanvases(pageWrap);
       pageWrap.innerHTML = '<div class="load-msg">開いています…</div>';
@@ -896,20 +954,22 @@
         return;
       }
       loadDoc(file.data).then(function(doc){
-        if(currentBook !== meta){ doc.destroy(); return; }
+        if(myOpen !== openSeq || currentBook !== meta){ doc.destroy(); return; }
         currentDoc = doc;
         pageAnchor = Math.min(Math.max(1, meta.lastPage || 1), doc.numPages);
         updateSpreadUi();
         resetZoom();
         renderPages();
       }).catch(function(err){
+        if(myOpen !== openSeq || currentBook !== meta) return;
         console.error(err);
         pageWrap.innerHTML = '<div class="load-msg">読み込み中にエラーが発生しました。</div>';
       });
-    });
+    }).catch(dbFail);
   }
 
   function closeViewer(){
+    openSeq++;
     setSelectMode(false);
     clearTimeout(saveTimer); saveTimer = null;
     if(currentBook){ currentBook.lastPage = pageAnchor; dbPut("books", currentBook).catch(dbFail); }
@@ -919,14 +979,20 @@
     detailTasks.forEach(function(t){ try{ t.cancel(); }catch(e){} });
     detailTasks = [];
     renderInfo = null; gesture = null;
+    sliderDrag = null; clearTimeout(sliderRenderTimer); sliderRenderTimer = null;
     lastRenderW = 0; lastRenderH = 0; pendingResize = false;
     clearTimeout(resizeTimer); resizeTimer = null;
     if(currentDoc){ currentDoc.destroy(); currentDoc = null; }
     currentBook = null; currentIndex = null; indexPromise = null; outlinePromise = null;
     clearHits();
+    clearTimeout(searchTimer); searchTimer = null;
+    searchOverlay.classList.remove("active"); searchInput.blur();
+    searchInput.value = ""; searchResults.innerHTML = ""; searchStatus.textContent = "";
+    tocSeq++; tocOverlay.classList.remove("active");
+    tocList.innerHTML = ""; tocStatus.textContent = "";
     setUiHidden(false);
     showView("library");
-    renderShelf();
+    renderShelf().catch(dbFail);
   }
   $("back-btn").addEventListener("click", uiBack);
   $("viewer-title").addEventListener("click", function(){
@@ -957,12 +1023,16 @@
     if(!currentDoc) return;
     var seq = ++renderSeq;
     cancelRenders();
+    clearTimeout(detailTimer);
+    detailTasks.forEach(function(t){ try{ t.cancel(); }catch(e){} });
+    detailTasks = [];
     var doc = currentDoc;
     var numPages = doc.numPages;
     var pages = pagesShown(pageAnchor, numPages);
     // 余白は付けず、画面いっぱいまで使う
     var containerW = pageArea.clientWidth;
     var containerH = pageArea.clientHeight;
+    if(containerW <= 0 || containerH <= 0) return;
     lastRenderW = containerW;
     lastRenderH = containerH;
     var count = pages.length, gap = 2;   // 見開きの2ページの間の線の太さ(index.html の .page-wrap の gap と同じにする)
@@ -979,12 +1049,13 @@
 
     Promise.all(pages.map(function(p){ return doc.getPage(p); })).then(function(pageObjs){
       if(seq !== renderSeq) return;
-      var baseVp = pageObjs[0].getViewport({scale:1});
-      var widthBudget = (containerW - gap * (count - 1)) / count;
-      var fit = Math.min(widthBudget / baseVp.width, containerH / baseVp.height);
+      var baseVps = pageObjs.map(function(p){ return p.getViewport({scale:1}); });
+      var sumW = baseVps.reduce(function(s, vp){ return s + vp.width; }, 0);
+      var maxH = baseVps.reduce(function(m, vp){ return Math.max(m, vp.height); }, 0);
+      var fit = Math.min((containerW - gap * (count - 1)) / Math.max(1, sumW), containerH / Math.max(1, maxH));
       var scale = fit * z;
-      fitW = count * baseVp.width * fit + gap * (count - 1);
-      fitH = baseVp.height * fit;
+      fitW = sumW * fit + gap * (count - 1);
+      fitH = maxH * fit;
 
       var frag = document.createDocumentFragment();
       var boxes = [], minD = dpr;
@@ -1021,7 +1092,7 @@
       });
 
       Promise.all(jobs).then(function(){
-        if(seq !== renderSeq) return;
+        if(seq !== renderSeq){ releaseCanvases(frag); return; }
         pageWrap.classList.remove("show");
         releaseCanvases(pageWrap);
         pageWrap.innerHTML = "";
@@ -1038,6 +1109,7 @@
           });
         }
       }).catch(function(err){
+        releaseCanvases(frag);
         if(err && err.name === "RenderingCancelledException") return;
         console.error(err);
       });
@@ -1072,28 +1144,30 @@
       var x1 = Math.max(br.left, ar.left), y1 = Math.max(br.top, ar.top);
       var x2 = Math.min(br.right, ar.right), y2 = Math.min(br.bottom, ar.bottom);
       var old = box.querySelector("canvas.detail");
-      if(x2 - x1 < 1 || y2 - y1 < 1){ if(old) old.remove(); return; }
+      if(x2 - x1 < 1 || y2 - y1 < 1){ if(old){ old.width = 0; old.height = 0; old.remove(); } return; }
       // ページの中での、見えている範囲(CSS の px)
       var vx = Math.floor(x1 - br.left), vy = Math.floor(y1 - br.top);
       var vw = Math.ceil(x2 - br.left) - vx, vh = Math.ceil(y2 - br.top) - vy;
+      var d = Math.min(dpr, Math.sqrt(MAX_CANVAS_PX / Math.max(1, info.boxes.length) / Math.max(1, vw * vh)));
       var c = document.createElement("canvas");
       c.className = "detail";
-      c.width = Math.floor(vw * dpr);
-      c.height = Math.floor(vh * dpr);
+      c.width = Math.max(1, Math.floor(vw * d));
+      c.height = Math.max(1, Math.floor(vh * d));
       c.style.left = vx + "px"; c.style.top = vy + "px";
       c.style.width = vw + "px"; c.style.height = vh + "px";
       var task = info.pages[i].render({
         canvasContext: c.getContext("2d"),
         viewport: info.pages[i].getViewport({scale: info.scale}),
-        transform: [dpr, 0, 0, dpr, -vx * dpr, -vy * dpr]
+        transform: [d, 0, 0, d, -vx * d, -vy * d]
       });
       detailTasks.push(task);
       task.promise.then(function(){
-        if(my !== detailSeq || info.seq !== renderSeq) return;
+        if(my !== detailSeq || info.seq !== renderSeq){ c.width = 0; c.height = 0; return; }
         var prev = box.querySelector("canvas.detail");
         if(prev){ prev.width = 0; prev.height = 0; prev.remove(); }
         box.insertBefore(c, box.querySelector(".hl-layer"));
       }).catch(function(err){
+        c.width = 0; c.height = 0;
         if(err && err.name === "RenderingCancelledException") return;
         console.error(err);
       });
@@ -1101,13 +1175,21 @@
   }
 
   var saveTimer = null;
+  function flushProgress(){
+    if(!saveTimer || !currentBook) return;
+    clearTimeout(saveTimer); saveTimer = null;
+    currentBook.lastPage = pageAnchor;
+    dbPut("books", currentBook).catch(dbFail);
+  }
   function saveProgress(){
     if(!currentBook) return;
     currentBook.lastPage = pageAnchor;
     var rec = currentBook;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(function(){ dbPut("books", rec).catch(dbFail); }, 400);
+    saveTimer = setTimeout(function(){ saveTimer = null; dbPut("books", rec).catch(dbFail); }, 400);
   }
+  window.addEventListener("pagehide", flushProgress);
+  document.addEventListener("visibilitychange", function(){ if(document.visibilityState === "hidden") flushProgress(); });
 
   function goTo(p){
     if(!currentDoc) return;
@@ -1119,7 +1201,7 @@
   function goNext(){
     if(!currentDoc) return;
     var n = currentDoc.numPages;
-    if(!isSpread()) goTo(pageAnchor + 1);
+    if(!isSpread()){ if(pageAnchor < n) goTo(pageAnchor + 1); }
     else {
       var left = spreadAnchor(pageAnchor);
       if(spreadCover && left === 1){ if(n >= 2) goTo(2); }
@@ -1128,7 +1210,7 @@
   }
   function goPrev(){
     if(!currentDoc) return;
-    if(!isSpread()) goTo(pageAnchor - 1);
+    if(!isSpread()){ if(pageAnchor > 1) goTo(pageAnchor - 1); }
     else {
       var left = spreadAnchor(pageAnchor);
       if(left <= 1) return;
@@ -1136,10 +1218,12 @@
       else goTo(Math.max(1, left - 2));
     }
   }
-  $("nav-next").addEventListener("click", goNext);
-  $("nav-prev").addEventListener("click", goPrev);
+  $("nav-next").addEventListener("click", function(){ if(Date.now() < suppressClickUntil) return; goNext(); });
+  $("nav-prev").addEventListener("click", function(){ if(Date.now() < suppressClickUntil) return; goPrev(); });
   document.addEventListener("keydown", function(e){
-    if(!$("view-viewer").classList.contains("active") || $("search-overlay").classList.contains("active") || $("toc-overlay").classList.contains("active")) return;
+    if(modalOpen || !$("view-viewer").classList.contains("active") || $("search-overlay").classList.contains("active") || $("toc-overlay").classList.contains("active")) return;
+    var tag = e.target && e.target.tagName;
+    if(tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if(e.key === "ArrowRight" || e.key === "PageDown") goNext();
     else if(e.key === "ArrowLeft" || e.key === "PageUp") goPrev();
   });
@@ -1175,7 +1259,7 @@
   }
   pageSlider.addEventListener("pointerdown", function(e){
     if(!currentDoc || e.button > 0) return;
-    sliderDrag = {id: e.pointerId, x: e.clientX, y: e.clientY, active: false, page: pageAnchor};
+    sliderDrag = {id: e.pointerId, x: e.clientX, y: e.clientY, active: false, page: pagesShown(pageAnchor, currentDoc.numPages)[0]};
   });
   pageSlider.addEventListener("pointermove", function(e){
     var d = sliderDrag;
@@ -1351,12 +1435,26 @@
     var now = Date.now();
     if(lastTap && now - lastTap.t < 320 && Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < 30){
       lastTap = null;
-      if(isZoomed()){ resetZoom(); renderPages(); }
+      if(isZoomed()){ suppressClickUntil = Date.now() + 400; resetZoom(); renderPages(); }
     } else {
       lastTap = {t: now, x: t.clientX, y: t.clientY};
     }
   });
-  pageArea.addEventListener("touchcancel", function(){ gesture = null; });
+  pageArea.addEventListener("touchcancel", function(){
+    var g = gesture;
+    gesture = null;
+    if(!g) return;
+    if(g.type === "pinch"){
+      if(!isZoomed()) resetZoom();
+      if(zoom !== renderedZoom) renderPages();
+      else {
+        clampPan(); applyTransform(); scheduleDetail();
+        if(pendingSel){ if(!hasSelection()) restoreSelection(pendingSel); pendingSel = null; }
+      }
+    } else if(g.moved && isZoomed()){
+      scheduleDetail();
+    }
+  });
 
   // ブラウザ自体の拡大を止める(iPad の Safari は viewport の指定を無視するため)
   document.addEventListener("gesturestart", function(e){ e.preventDefault(); });
@@ -1374,6 +1472,7 @@
     div.style.setProperty("--scale-factor", viewport.scale);
     box.appendChild(div);
     return page.getTextContent().then(function(tc){
+      if(!div.isConnected || !selectMode) return;
       return pdfjsLib.renderTextLayer({textContentSource: tc, container: div, viewport: viewport, textDivs: []}).promise;
     }).catch(function(err){ console.error(err); });
   }
@@ -1440,8 +1539,14 @@
   }
   // コピーするとき、日本語の行の途中の改行(PDFの行の折り返し)を外して、1つの文にする
   document.addEventListener("copy", function(e){
-    if(!selectMode || !e.clipboardData) return;
-    var text = String(window.getSelection() || "");
+    if(!selectMode || modalOpen || !e.clipboardData) return;
+    if($("search-overlay").classList.contains("active") || $("toc-overlay").classList.contains("active")) return;
+    var sel = window.getSelection();
+    if(!sel || !sel.rangeCount) return;
+    var node = sel.getRangeAt(0).commonAncestorContainer;
+    var el = node && node.nodeType === 3 ? node.parentNode : node;
+    if(!el || !el.closest || !el.closest(".textLayer")) return;
+    var text = String(sel || "");
     if(!text) return;
     e.clipboardData.setData("text/plain", text.replace(/([^\x00-\x7F])\n+(?=[^\x00-\x7F])/g, "$1"));
     e.preventDefault();
@@ -1464,9 +1569,17 @@
   });
 
   var resizeTimer = null, lastRenderW = 0, lastRenderH = 0, pendingResize = false;
+  function isViewerObscured(){
+    return modalOpen || $("search-overlay").classList.contains("active") || $("toc-overlay").classList.contains("active");
+  }
+  function flushPendingResize(){
+    if(!pendingResize || !currentDoc || isViewerObscured()) return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(applyResize, 150);
+  }
   function applyResize(){
     if(!currentDoc) return;
-    if(document.visibilityState === "hidden"){ pendingResize = true; return; }
+    if(document.visibilityState === "hidden" || isViewerObscured()){ pendingResize = true; return; }
     var w = pageArea.clientWidth, h = pageArea.clientHeight;
     if(w <= 0 || h <= 0) return;
     pendingResize = false;
@@ -1538,21 +1651,29 @@
     return best;
   }
 
+  var tocSeq = 0;
   $("toc-btn").addEventListener("click", function(){
     if(!currentDoc) return;
+    var doc = currentDoc, myToc = ++tocSeq;
+    var wasActive = tocOverlay.classList.contains("active");
     tocOverlay.classList.add("active");
-    pushUi("toc");
+    if(!wasActive) pushUi("toc");
     tocList.innerHTML = "";
     tocStatus.textContent = "読み込み中…";
     loadOutline().then(function(o){
+      if(myToc !== tocSeq || currentDoc !== doc || !tocOverlay.classList.contains("active")) return;
       if(o.nodes.length === 0){ tocStatus.textContent = "このPDFにはアウトラインがありません"; return; }
       tocStatus.textContent = "";
       renderToc(o);
-    }).catch(function(){ tocStatus.textContent = "アウトラインを読み込めませんでした"; });
+    }).catch(function(){
+      if(myToc !== tocSeq || currentDoc !== doc || !tocOverlay.classList.contains("active")) return;
+      tocStatus.textContent = "アウトラインを読み込めませんでした";
+    });
   });
   $("toc-close").addEventListener("click", uiBack);
 
   function renderToc(o){
+    tocList.innerHTML = "";
     var cur = currentTocNode(o.nodes);
     // 最初は2階層目まで開き、今の位置の上の階層も開いておく
     var open = {};
@@ -1611,14 +1732,15 @@
   var searchStatus = $("search-status"), searchResults = $("search-results");
 
   $("search-btn").addEventListener("click", function(){
+    var wasActive = searchOverlay.classList.contains("active");
     searchOverlay.classList.add("active");
-    pushUi("search");
+    if(!wasActive) pushUi("search");
     searchStatus.textContent = "";
     setTimeout(function(){ searchInput.focus(); searchInput.select(); }, 50);
     if(!currentIndex && currentDoc) ensureIndex().catch(function(){});
   });
   $("search-close").addEventListener("click", uiBack);
-  function closeSearchOverlay(){ searchOverlay.classList.remove("active"); searchInput.blur(); }
+  function closeSearchOverlay(){ searchOverlay.classList.remove("active"); searchInput.blur(); flushPendingResize(); }
 
   function ensureIndex(){
     if(currentIndex) return Promise.resolve(currentIndex);
@@ -1629,8 +1751,17 @@
     function step(){
       if(currentDoc !== doc) throw new Error("closed");
       if(i > doc.numPages){
-        return dbPut("texts", {id: book.id, v: INDEX_VERSION, pages: pages}).catch(function(e){ console.error(e); })
-          .then(function(){ currentIndex = pages; searchStatus.textContent = ""; return pages; });
+        return tx(["books","texts"], "readwrite", function(t){
+          var req = t.objectStore("books").get(book.id);
+          req.onsuccess = function(){
+            if(req.result) t.objectStore("texts").put({id: book.id, v: INDEX_VERSION, pages: pages});
+          };
+          return req;
+        }).catch(function(e){ console.error(e); })
+          .then(function(){
+            if(currentDoc !== doc) throw new Error("closed");
+            currentIndex = pages; searchStatus.textContent = ""; return pages;
+          });
       }
       searchStatus.textContent = "検索用の索引を作成中… " + i + " / " + doc.numPages + "(初回のみ)";
       return doc.getPage(i).then(function(page){
@@ -1662,14 +1793,15 @@
   function runSearch(raw){
     var q = normStr(raw);
     if(!q){ searchResults.innerHTML = ""; if(currentIndex) searchStatus.textContent = ""; return; }
+    var doc = currentDoc;
     ensureIndex().then(function(pages){
-      if(normStr(searchInput.value) !== q) return;   // 打ち直された
+      if(currentDoc !== doc || normStr(searchInput.value) !== q) return;   // 本が変わった／打ち直された
       var found = [];
       for(var i=0;i<pages.length && found.length < MAX_HITS;i++){
         var cur = pages[i], next = pages[i+1] || "";
         // 次のページの先頭を足して、ページをまたぐ語も拾う
         var hay = cur + next.slice(0, q.length - 1);
-        var ctx = cur + next.slice(0, 40);
+        var ctx = cur + next.slice(0, Math.max(40, q.length + 30));
         var ps = findAll(hay, q, cur.length);
         for(var j=0;j<ps.length && found.length < MAX_HITS;j++){
           var pos = ps[j];
@@ -1841,7 +1973,7 @@
           sheet.querySelector("#ms-import").addEventListener("click", function(){ close(); importInput.click(); });
         }
       );
-    });
+    }).catch(dbFail);
   }
 
   function prepareBackupBook(b){
@@ -1856,10 +1988,10 @@
     return out;
   }
   function applyBackupFields(target, src){
-    if(!src) return target;
-    if(src.title) target.title = String(src.title);
-    if(src.lastPage){
-      var lp = Math.max(1, src.lastPage | 0);
+    if(!src || typeof src !== "object") return target;
+    if(typeof src.title === "string" && src.title.trim()) target.title = src.title;
+    if(typeof src.lastPage === "number" && isFinite(src.lastPage) && src.lastPage >= 1){
+      var lp = Math.floor(src.lastPage);
       target.lastPage = target.numPages ? Math.min(lp, target.numPages) : lp;
     }
     if(typeof src.displayName === "string"){
@@ -1869,8 +2001,8 @@
     }
     if(typeof src.subject === "string"){
       var sub = src.subject.trim();
-      if(sub) target.subject = sub;
-      else delete target.subject;
+      if(sub && sub !== "__new__") target.subject = sub;
+      else if(!sub) delete target.subject;
     }
     if(Array.isArray(src.tags)){
       var tags = normalizeTags(src.tags.filter(function(t){ return typeof t === "string"; }));
@@ -1894,7 +2026,7 @@
         books: books
       };
       saveTextFile("bunko-backup-" + today() + ".json", JSON.stringify(data, null, 1));
-    });
+    }).catch(dbFail);
   }
 
   function saveTextFile(name, text){
@@ -1934,9 +2066,12 @@
     });
   });
 
+  var VALID_THEMES = {system: true, light: true, dark: true};
   function importBackup(data){
-    if(data.settings){
-      if(data.settings.theme){ lsSet("bunko-theme", data.settings.theme); applyTheme(data.settings.theme); }
+    if(data.settings && typeof data.settings === "object"){
+      if(typeof data.settings.theme === "string" && VALID_THEMES[data.settings.theme]){
+        lsSet("bunko-theme", data.settings.theme); applyTheme(data.settings.theme);
+      }
       if(data.settings.spread === true || data.settings.spread === "spread") spreadMode = "spread";
       else if(data.settings.spread === false || data.settings.spread === "single") spreadMode = "single";
       else if(data.settings.spread === "auto") spreadMode = "auto";
@@ -1949,19 +2084,22 @@
     }
     return Promise.all([dbAll("books"), dbGet("kv", "pending")]).then(function(r){
       var local = r[0];
-      var pend = (r[1] && r[1].items) || [];
+      var pend = (r[1] && Array.isArray(r[1].items)) ? r[1].items : [];
       var applied = 0, waiting = 0, puts = [];
       data.books.forEach(function(x){
-        if(!x || !x.fingerprint) return;
-        var m = local.filter(function(b){ return b.fingerprint === x.fingerprint; })[0];
+        if(!x || typeof x !== "object" || typeof x.fingerprint !== "string" || !x.fingerprint.trim()) return;
+        var fp = x.fingerprint;
+        var m = local.filter(function(b){ return b.fingerprint === fp; })[0];
         if(m){
           applyBackupFields(m, x);
           if(!m.numPages) m.lastPage = 1;
           puts.push(m);
           applied++;
         } else {
-          pend = pend.filter(function(p){ return p.fingerprint !== x.fingerprint; });
-          pend.push(applyBackupFields({fingerprint: x.fingerprint, numPages: x.numPages, size: x.size}, x));
+          pend = pend.filter(function(p){ return p && p.fingerprint !== fp; });
+          var np = (typeof x.numPages === "number" && isFinite(x.numPages) && x.numPages > 0) ? Math.floor(x.numPages) : undefined;
+          var sz = (typeof x.size === "number" && isFinite(x.size) && x.size >= 0) ? x.size : undefined;
+          pend.push(applyBackupFields({fingerprint: fp, numPages: np, size: sz}, x));
           waiting++;
         }
       });
@@ -1969,24 +2107,11 @@
         puts.forEach(function(m){ t.objectStore("books").put(m); });
         t.objectStore("kv").put({id: "pending", items: pend});
       }).then(function(){
-        renderShelf();
+        renderShelf().catch(dbFail);
         var msg = applied + "冊に反映しました";
         if(waiting) msg += "／" + waiting + "冊は、PDFを追加したときに反映します";
         toast(msg, 4500);
       });
-    });
-  }
-
-  // 追加したPDFが、読み込み済みのバックアップにあれば、書名と最後のページを引き継ぐ
-  function applyPending(meta){
-    if(!meta.fingerprint) return Promise.resolve();
-    return dbGet("kv", "pending").then(function(rec){
-      var items = (rec && rec.items) || [];
-      var m = items.filter(function(x){ return x.fingerprint === meta.fingerprint; })[0];
-      if(!m) return;
-      applyBackupFields(meta, m);
-      rec.items = items.filter(function(x){ return x !== m; });
-      return dbPut("kv", rec);
     });
   }
 
@@ -2028,35 +2153,48 @@
   }
   // Android の共有メニューから受け取ったPDFを取り出す(sw.js が入れ物「share-inbox」に置き、?share=件数 で開き直す)
   function takeShared(){
-    if(!/[?&]share=/.test(location.search) || !window.caches) return Promise.resolve([]);
-    try{ window.history.replaceState(null, "", location.pathname); }catch(e){}
-    return caches.open("share-inbox").then(function(c){
+    var m = /[?&]share=(\d+)/.exec(location.search);
+    if(m){
+      try{ window.history.replaceState(null, "", location.pathname); }catch(e){}
+      if(m[1] === "0") toast("共有されたPDFを受け取れませんでした", 3500);
+    }
+    if(!window.caches) return Promise.resolve([]);
+    return caches.has("share-inbox").then(function(exists){
+      if(!exists) return [];
+      return caches.open("share-inbox").then(function(c){
       return c.keys().then(function(keys){
-        keys.sort(function(a, b){ return +a.url.split("/").pop() - +b.url.split("/").pop(); });
+        if(!keys.length) return [];
+        keys.sort(function(a, b){ return a.url < b.url ? -1 : (a.url > b.url ? 1 : 0); });
         return Promise.all(keys.map(function(k){
           return c.match(k).then(function(r){
+            if(!r) return null;
             return r.blob().then(function(b){
-              return new File([b], decodeURIComponent(r.headers.get("X-Name") || "shared.pdf"), {type: "application/pdf"});
+              var rawName = r.headers.get("X-Name") || "shared.pdf";
+              var name = "shared.pdf";
+              try{ name = decodeURIComponent(rawName); }catch(e){ name = rawName; }
+              return {key: k, file: new File([b], name, {type: "application/pdf"})};
             });
-          });
-        }));
+          }).catch(function(err){ console.error(err); return null; });
+        })).then(function(items){ return items.filter(Boolean); });
+      });
       });
     }).catch(function(err){ console.error(err); return []; });
   }
-  renderShelf().then(function(){
+  renderShelf().catch(dbFail).then(function(){
     return takeShared();
   }).then(function(shared){
     if(shared.length){
-      // 追加できなかったものがあれば、入れ物に残す(次の共有で置き換わるまで、失わない)
-      addFiles(shared, true).then(function(failed){
-        if(failed === 0) caches.delete("share-inbox").catch(function(){});
+      // 取り込めたエントリだけを個別削除する(失敗分や並行共有分は失わない)
+      addFiles(shared, true, function(entry){
+        if(!entry || !entry.key || !window.caches) return;
+        return caches.open("share-inbox").then(function(c){ return c.delete(entry.key); }).catch(function(){});
       });
       return;
     }
     var reopen = null;
     try{ reopen = sessionStorage.getItem("bunko-reopen"); sessionStorage.removeItem("bunko-reopen"); }catch(e){}
     if(reopen) openBook(reopen);
-  });
+  }).catch(dbFail);
 
   // テスト用に内部の関数を出しておく(画面の動作には使わない)
   window.__bunko = {
