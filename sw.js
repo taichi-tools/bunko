@@ -1,8 +1,13 @@
 // build.py が作るファイル。直接書き換えない。
-const CACHE = "bunko-f76eb80c83de";
+const CACHE = "bunko-7013cf3cc00e";
 const FILES = [
   "index.html",
   "app.js",
+  "drive-sync.js",
+  "drive-sync-logic.mjs",
+  "notes-logic.mjs",
+  "firebase-config.js",
+  "lib/firebase.js",
   "manifest.webmanifest",
   "icons/apple-touch-icon.png",
   "icons/icon-192.png",

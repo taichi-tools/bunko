@@ -1,7 +1,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "0.11.5";
+  var APP_VERSION = "0.13.4";
   var INDEX_VERSION = 2;          // 索引の作り方を変えたら上げる(古い索引は作り直す)
   var MAX_HITS = 1000;
 
@@ -48,7 +48,7 @@
       // 古い版がホーム画面のアプリやほかのタブで開いたままだと、保存先の作りを変えられずに止まる
       r.onblocked = function(){
         shelf.innerHTML = '<div class="empty-state"><p class="big">古い版が開いたままです</p>' +
-          '<p>ホーム画面のDIGITAL教材と、ほかのタブで開いているDIGITAL教材を<br>すべて閉じてから、開き直してください。</p></div>';
+          '<p>ホーム画面のDIGITALテキストと、ほかのタブで開いているDIGITALテキストを<br>すべて閉じてから、開き直してください。</p></div>';
       };
     });
     return p;
@@ -501,11 +501,13 @@
         el.className = "book";
         var pct = (b.numPages && b.lastPage) ? Math.min(100, Math.round((b.lastPage / b.numPages) * 100)) : 0;
         var label = !b.numPages ? "読み込み失敗" : (b.lastOpenedAt ? "p." + b.lastPage + " / " + b.numPages : "全" + b.numPages + "ページ");
+        var noteCount = getActiveNotesForBook(b).length;
+        var noteBadge = noteCount > 0 ? '<span class="book-note-badge" title="付箋 ' + noteCount + '件">📌 ' + noteCount + '</span>' : '';
         el.innerHTML =
           '<div class="cover" style="background:var(--spine-' + (b.color || 1) + ')"></div>' +
           '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
           '<div class="book-title"></div>' +
-          '<div class="book-meta">' + label + '</div>';
+          '<div class="book-meta"><span>' + label + '</span>' + noteBadge + '</div>';
         var box = el.querySelector(".cover");
         if(covers[b.id]) showCover(box, covers[b.id]);
         else if(b.numPages) backfillCover(b, box);
@@ -882,6 +884,399 @@
     });
   }
 
+  function upsertBookFromDrive(file, info){
+    var buf;
+    return file.arrayBuffer().then(function(b){
+      buf = b;
+      return loadDoc(buf.slice(0));
+    }).then(function(doc){
+      var fp = (doc.fingerprints && doc.fingerprints[0]) || null;
+      var numPages = doc.numPages;
+      return makeCover(doc).catch(function(err){ console.error(err); return null; }).then(function(cover){
+        doc.destroy();
+        var title = file.name.replace(/\.pdf$/i, "");
+        return dbAll("books").then(function(books){
+          var targetId = info && info.existingBook ? info.existingBook.id : null;
+          var same = (targetId && books.filter(function(x){ return x.id === targetId; })[0]) ||
+            books.filter(function(x){
+              return (info && info.driveFileId && x.driveFileId === info.driveFileId) || (fp && x.fingerprint === fp);
+            })[0];
+          if(same){
+            var merged = Object.assign({}, same, {
+              title: title,
+              numPages: numPages,
+              lastPage: Math.min(same.lastPage || 1, numPages),
+              fingerprint: fp,
+              size: buf.byteLength,
+              driveFileId: info.driveFileId,
+              driveMd5: info.driveMd5 || "",
+              driveModifiedTime: info.driveModifiedTime || ""
+            });
+            if(info.subject && !merged.subject) merged.subject = info.subject;
+            return tx(["books","files","covers","texts"], "readwrite", function(t){
+              t.objectStore("files").put({id: merged.id, data: buf});
+              t.objectStore("books").put(merged);
+              if(cover) t.objectStore("covers").put({id: merged.id, blob: cover});
+              t.objectStore("texts").delete(merged.id);
+            }).then(function(){ return {status: "updated", id: merged.id}; });
+          }
+          var meta = {
+            id: "b_" + Date.now() + "_" + Math.random().toString(36).slice(2,8),
+            title: title, addedAt: Date.now(), lastOpenedAt: 0,
+            lastPage: 1, numPages: numPages, fingerprint: fp,
+            size: buf.byteLength, color: hashIndex(title, 6),
+            driveFileId: info.driveFileId,
+            driveMd5: info.driveMd5 || "",
+            driveModifiedTime: info.driveModifiedTime || ""
+          };
+          if(info && info.subject) meta.subject = info.subject;
+          return tx(["books","files","covers"], "readwrite", function(t){
+            t.objectStore("files").put({id: meta.id, data: buf});
+            t.objectStore("books").put(meta);
+            if(cover) t.objectStore("covers").put({id: meta.id, blob: cover});
+          }).then(function(){ return {status: "added", id: meta.id}; });
+        });
+      });
+    }).catch(function(err){
+      console.error(err);
+      return {status: "failed", id: null};
+    });
+  }
+
+  var driveSyncBusy = false;
+  function triggerDriveSync(){
+    var drv = window.__digitalTextDrive;
+    if(!drv){ toast("Drive同期モジュールの読み込み中です", 2500); return Promise.resolve(); }
+    return (typeof drv.waitForAuthReady === "function" ? drv.waitForAuthReady() : Promise.resolve()).then(function(){
+      if(!drv.getCurrentAuthUser()){
+        openDriveSettingsModal();
+        return;
+      }
+      openDriveBrowserModal();
+    });
+  }
+
+  function runDriveSyncNow(onAfter){
+    var drv = window.__digitalTextDrive;
+    if(driveSyncBusy){ toast("一覧を更新中です…", 2000); return Promise.resolve(); }
+    driveSyncBusy = true;
+    var btn = $("sync-drive-btn");
+    if(btn) btn.disabled = true;
+    requestPersist();
+    return drv.runDriveSync({
+      getLocalBooks: function(){ return dbAll("books"); },
+      upsertFromDrive: upsertBookFromDrive,
+      linkLocalBook: function(localBook, remote){
+        var patched = Object.assign({}, localBook, {
+          driveFileId: remote.id,
+          driveMd5: remote.md5Checksum || "",
+          driveModifiedTime: remote.modifiedTime || ""
+        });
+        if(remote.subject && !patched.subject) patched.subject = remote.subject;
+        return dbPut("books", patched).then(function(){ return true; });
+      },
+      onProgress: function(msg){ toast(msg, 2500); }
+    }).then(function(res){
+      return renderShelf().then(function(){
+        var msg = "一覧更新完了（Drive " + res.totalRemote + "件）";
+        if(res.linked) msg += " / 既存本を自動紐づけ " + res.linked + "件";
+        if(res.updated) msg += " / 保存済み更新 " + res.updated + "件";
+        if(res.failed) msg += " / 更新失敗 " + res.failed + "件";
+        toast(msg, 4000);
+        if(typeof onAfter === "function") onAfter(res);
+      });
+    }).catch(function(err){
+      toast(err && err.message ? err.message : "Drive の一覧取得に失敗しました", 4500);
+    }).finally(function(){
+      driveSyncBusy = false;
+      if(btn) btn.disabled = false;
+    });
+  }
+
+  function openDriveBrowserModal(){
+    var drv = window.__digitalTextDrive;
+    if(!drv){ toast("Drive同期モジュールの読み込み中です", 2500); return; }
+    var cached = typeof drv.getCachedCatalog === "function" ? drv.getCachedCatalog() : { items: [], syncedAt: "" };
+    var catalogItems = cached.items || [];
+    var syncedAt = cached.syncedAt || drv.getLastSyncAt() || "";
+    var filterQuery = "";
+    var activeDownloads = {};
+
+    var body =
+      '<h2>Google Drive から教材を選ぶ</h2>' +
+      '<div class="drive-browser-bar">' +
+      '<input type="search" id="db-search" placeholder="教材名・科目で絞り込み" autocomplete="off">' +
+      '<button class="drive-mini-btn plain" id="db-refresh">更新</button>' +
+      '<button class="drive-mini-btn plain" id="db-settings">設定</button>' +
+      '</div>' +
+      '<p class="drive-summary" id="db-summary"></p>' +
+      '<div class="drive-list" id="db-list"></div>' +
+      '<button class="modal-btn plain block" id="db-close">閉じる</button>';
+
+    showModal(body, function(sheet, close){
+      var listEl = sheet.querySelector("#db-list");
+      var summaryEl = sheet.querySelector("#db-summary");
+      var searchEl = sheet.querySelector("#db-search");
+      var refreshBtn = sheet.querySelector("#db-refresh");
+      var closed = false;
+
+      function closeModal(){ closed = true; close(); }
+      sheet.querySelector("#db-close").addEventListener("click", closeModal);
+      sheet.querySelector("#db-settings").addEventListener("click", function(){
+        closeModal();
+        openDriveSettingsModal();
+      });
+
+      function renderCatalog(){
+        if(closed) return Promise.resolve();
+        return dbAll("books").then(function(localBooks){
+          if(closed) return;
+          var downloadedCount = 0;
+          var byId = {};
+          for(var i = 0; i < localBooks.length; i++){
+            if(localBooks[i].driveFileId) byId[localBooks[i].driveFileId] = localBooks[i];
+          }
+          for(var j = 0; j < catalogItems.length; j++){
+            if(byId[catalogItems[j].id]) downloadedCount++;
+          }
+          summaryEl.textContent =
+            "Drive " + catalogItems.length + "件 / この端末に保存済み " + downloadedCount + "件" +
+            (syncedAt ? "（" + syncedAt + "）" : "");
+
+          var groups = drv.groupRemoteCatalog(catalogItems, localBooks, filterQuery);
+          if(!groups.length){
+            listEl.innerHTML = '<p class="note">' +
+              (catalogItems.length ? "条件に一致する教材がありません。" : "一覧を読み込んでいます…") +
+              '</p>';
+            return;
+          }
+          var html = "";
+          for(var g = 0; g < groups.length; g++){
+            var grp = groups[g];
+            html += '<div class="drive-group-title">' + escapeHtml(grp.groupName) + '（' + grp.items.length + '）</div>';
+            for(var k = 0; k < grp.items.length; k++){
+              var it = grp.items[k];
+              var busy = Boolean(activeDownloads[it.id]);
+              var metaParts = [];
+              if(it.folderPath && it.folderPath !== it.groupName) metaParts.push(it.folderPath);
+              if(it.sizeText) metaParts.push(it.sizeText);
+              if(it.downloaded) metaParts.push(it.needsUpdate ? "更新あり" : "保存済み");
+              html +=
+                '<div class="drive-item" data-drive-id="' + escapeHtml(it.id) + '">' +
+                '<div class="drive-item-info">' +
+                '<div class="drive-item-title">' + escapeHtml(it.displayName) + '</div>' +
+                '<div class="drive-item-meta">' + escapeHtml(metaParts.join(" ・ ")) + '</div>' +
+                '</div>' +
+                '<div class="drive-item-actions">';
+              if(it.downloaded){
+                if(it.needsUpdate){
+                  html += '<button class="drive-mini-btn primary" data-act="dl" data-id="' + escapeHtml(it.id) + '"' + (busy ? " disabled" : "") + '>' + (busy ? "更新中…" : "更新") + '</button>';
+                } else {
+                  html += '<button class="drive-mini-btn primary" data-act="open" data-book-id="' + escapeHtml(it.localBookId) + '">開く</button>';
+                }
+                html += '<button class="drive-mini-btn plain" data-act="remove" data-book-id="' + escapeHtml(it.localBookId) + '"' + (busy ? " disabled" : "") + '>削除</button>';
+              } else {
+                html += '<button class="drive-mini-btn primary" data-act="dl" data-id="' + escapeHtml(it.id) + '"' + (busy ? " disabled" : "") + '>' + (busy ? "取得中…" : "ダウンロード") + '</button>';
+              }
+              html += '</div></div>';
+            }
+          }
+          listEl.innerHTML = html;
+        });
+      }
+
+      searchEl.addEventListener("input", function(){
+        filterQuery = searchEl.value || "";
+        renderCatalog();
+      });
+
+      listEl.addEventListener("click", function(ev){
+        var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-act]") : null;
+        if(!btn) return;
+        var act = btn.getAttribute("data-act");
+        if(act === "open"){
+          var bookId = btn.getAttribute("data-book-id");
+          if(bookId){ closeModal(); openBook(bookId); }
+          return;
+        }
+        if(act === "remove"){
+          var delId = btn.getAttribute("data-book-id");
+          if(!delId) return;
+          dbGet("books", delId).then(function(book){
+            if(!book){ renderCatalog(); return; }
+            showModal(
+              '<h2>「' + escapeHtml(bookDisplayTitle(book)) + '」をこの端末から削除しますか？</h2>' +
+              '<p class="note">この端末に保存された PDF・最終閲覧ページ・タグ等の読書状態が削除されます。Google Drive 上の元ファイルは残ります。</p>' +
+              '<div class="modal-row">' +
+              '<button type="button" class="modal-btn plain" id="drv-del-cancel">キャンセル</button>' +
+              '<button type="button" class="modal-btn danger" id="drv-del-go">端末から削除</button>' +
+              '</div>',
+              function(cSheet, cClose){
+                cSheet.querySelector("#drv-del-cancel").addEventListener("click", function(){
+                  cClose();
+                  openDriveBrowserModal();
+                });
+                var goBtn = cSheet.querySelector("#drv-del-go");
+                goBtn.addEventListener("click", function(){
+                  if(goBtn.disabled) return;
+                  goBtn.disabled = true;
+                  if(currentBook && currentBook.id === book.id){
+                    if(currentDoc){ currentDoc.destroy(); currentDoc = null; }
+                    currentBook = null;
+                  }
+                  dbDeleteBook(book.id).then(function(){
+                    cClose();
+                    toast("この端末から削除しました（Drive の元ファイルは残ります）", 3000);
+                    return renderShelf();
+                  }).then(function(){
+                    openDriveBrowserModal();
+                  }).catch(function(err){
+                    goBtn.disabled = false;
+                    toast("削除に失敗しました: " + (err && err.message ? err.message : ""), 3500);
+                  });
+                });
+              }
+            );
+          }).catch(dbFail);
+          return;
+        }
+        if(act === "dl"){
+          var driveId = btn.getAttribute("data-id");
+          var target = null;
+          for(var i = 0; i < catalogItems.length; i++){
+            if(catalogItems[i].id === driveId){ target = catalogItems[i]; break; }
+          }
+          if(!target || activeDownloads[driveId]) return;
+          activeDownloads[driveId] = true;
+          renderCatalog();
+          requestPersist();
+          drv.downloadOneFromDrive(target, {
+            getLocalBooks: function(){ return dbAll("books"); },
+            upsertFromDrive: upsertBookFromDrive,
+            onProgress: function(msg){ toast(msg, 2500); }
+          }).then(function(res){
+            delete activeDownloads[driveId];
+            if(res && res.status === "failed"){
+              toast("ダウンロード後の保存に失敗しました", 3500);
+            } else {
+              toast("端末に保存しました: " + target.name.replace(/\.pdf$/i, ""), 3000);
+            }
+            return renderShelf();
+          }).then(renderCatalog).catch(function(err){
+            delete activeDownloads[driveId];
+            toast(err && err.message ? err.message : "ダウンロードに失敗しました", 4000);
+            renderCatalog();
+          });
+        }
+      });
+
+      function doRefresh(){
+        refreshBtn.disabled = true;
+        runDriveSyncNow(function(res){
+          if(res && Array.isArray(res.catalog)){
+            catalogItems = res.catalog;
+            syncedAt = res.syncedAt || syncedAt;
+          }
+          if(!closed) renderCatalog();
+        }).finally(function(){
+          if(!closed) refreshBtn.disabled = false;
+        });
+      }
+
+      refreshBtn.addEventListener("click", doRefresh);
+      renderCatalog();
+      doRefresh();
+    });
+  }
+
+  function openDriveSettingsModal(){
+    var drv = window.__digitalTextDrive;
+    if(!drv){ toast("Drive同期モジュールの読み込み中です", 2500); return; }
+    var user = drv.getCurrentAuthUser();
+    var rootId = drv.getConfiguredRootFolderId();
+    var lastSync = drv.getLastSyncAt();
+    var body = '<h2>Google Drive 連携設定</h2>';
+    if(user){
+      body +=
+        '<table class="info-table">' +
+        '<tr><td>ログイン中</td><td>' + escapeHtml(user.email || user.uid) + '</td></tr>' +
+        '<tr><td>前回一覧同期</td><td>' + escapeHtml(lastSync || "未実行") + '</td></tr>' +
+        '</table>' +
+        '<div class="field"><label for="ds-root-id">ルートフォルダ ID（空なら共有フォルダを自動検出）</label>' +
+        '<input type="text" id="ds-root-id" value="' + escapeHtml(rootId) + '" placeholder="自動検出（任意入力）" autocomplete="off"></div>' +
+        '<button class="modal-btn primary block" id="ds-open-browser">Drive から教材を選ぶ</button>' +
+        '<button class="modal-btn plain block" id="ds-save-root">フォルダ ID を保存</button>' +
+        '<button class="modal-btn plain block" id="ds-logout">ログアウト</button>' +
+        '<button class="modal-btn plain" id="ds-close" style="width:100%;">閉じる</button>';
+    } else {
+      body +=
+        '<p class="note">Trace と同じ Firebase アカウントで一度ログインすると、以降は再ログインなしで Google Drive の教材フォルダ一覧を同期し、この端末に入れたい PDF だけ選んでダウンロードできます。</p>' +
+        '<div class="field"><label for="ds-email">メールアドレス</label><input type="email" id="ds-email" autocomplete="username"></div>' +
+        '<div class="field"><label for="ds-pass">パスワード</label><input type="password" id="ds-pass" autocomplete="current-password"></div>' +
+        '<button class="modal-btn primary block" id="ds-login">ログイン</button>' +
+        '<button class="modal-btn plain" id="ds-close" style="width:100%;">閉じる</button>';
+    }
+    showModal(body, function(sheet, close){
+      sheet.querySelector("#ds-close").addEventListener("click", close);
+      if(user){
+        sheet.querySelector("#ds-save-root").addEventListener("click", function(){
+          drv.setConfiguredRootFolderId(sheet.querySelector("#ds-root-id").value);
+          toast("フォルダ ID を保存しました");
+        });
+        sheet.querySelector("#ds-open-browser").addEventListener("click", function(){
+          drv.setConfiguredRootFolderId(sheet.querySelector("#ds-root-id").value);
+          close();
+          openDriveBrowserModal();
+        });
+        sheet.querySelector("#ds-logout").addEventListener("click", function(){
+          drv.logoutDriveAuth().then(function(){
+            close();
+            toast("ログアウトしました");
+          });
+        });
+      } else {
+        var loginBtnEl = sheet.querySelector("#ds-login");
+        loginBtnEl.addEventListener("click", function(){
+          var email = sheet.querySelector("#ds-email").value;
+          var pass = sheet.querySelector("#ds-pass").value;
+          if(!email || !pass){ toast("メールアドレスとパスワードを入力してください"); return; }
+          loginBtnEl.disabled = true;
+          drv.loginWithEmail(email, pass).then(function(){
+            close();
+            toast("ログインしました。Drive 一覧を開きます…");
+            openDriveBrowserModal();
+          }).catch(function(err){
+            loginBtnEl.disabled = false;
+            toast("ログインに失敗しました: " + (err && err.message ? err.message : ""), 4000);
+          });
+        });
+      }
+    });
+  }
+
+  var syncDriveBtn = $("sync-drive-btn");
+  if(syncDriveBtn) syncDriveBtn.addEventListener("click", triggerDriveSync);
+  function bindDriveModule(){
+    var drv = window.__digitalTextDrive;
+    if(!drv || typeof drv.initDriveAuth !== "function") return;
+    drv.initDriveAuth();
+    if(typeof drv.onRemoteNotesChange === "function"){
+      drv.onRemoteNotesChange(function(info){
+        syncCurrentBookNotesWithCloud();
+        if(info && info.serverReady) flushPendingNotesSync();
+      });
+    }
+    window.addEventListener("online", function(){
+      syncCurrentBookNotesWithCloud();
+      flushPendingNotesSync();
+    });
+  }
+  if(window.__digitalTextDrive && typeof window.__digitalTextDrive.initDriveAuth === "function"){
+    bindDriveModule();
+  } else {
+    window.addEventListener("load", bindDriveModule);
+  }
+
   function requestPersist(){
     if(navigator.storage && navigator.storage.persist){
       navigator.storage.persisted().then(function(p){
@@ -932,6 +1327,7 @@
       if(currentDoc){ currentDoc.destroy(); currentDoc = null; }
       currentBook = meta;
       currentBook.lastOpenedAt = Date.now();
+      syncCurrentBookNotesWithCloud();
       // 開けなかったときも、閉じるときに別の本のページ番号で上書きしないよう、この本の位置で初期化する
       pageAnchor = Math.min(Math.max(1, meta.lastPage || 1), meta.numPages || 1);
       currentIndex = (texts && texts.v === INDEX_VERSION) ? texts.pages : null;
@@ -971,6 +1367,7 @@
   function closeViewer(){
     openSeq++;
     setSelectMode(false);
+    setNoteMode(false);
     clearTimeout(saveTimer); saveTimer = null;
     if(currentBook){ currentBook.lastPage = pageAnchor; dbPut("books", currentBook).catch(dbFail); }
     cancelRenders();
@@ -1097,6 +1494,7 @@
         releaseCanvases(pageWrap);
         pageWrap.innerHTML = "";
         pageWrap.appendChild(frag);
+        renderNotePins();
         pageWrap.classList.add("show");
         renderedZoom = z;
         clampPan();
@@ -1218,8 +1616,18 @@
       else goTo(Math.max(1, left - 2));
     }
   }
-  $("nav-next").addEventListener("click", function(){ if(Date.now() < suppressClickUntil) return; goNext(); });
-  $("nav-prev").addEventListener("click", function(){ if(Date.now() < suppressClickUntil) return; goPrev(); });
+  $("nav-next").addEventListener("click", function(e){
+    if(Date.now() < suppressClickUntil) return;
+    var pin = findNotePinAtPoint(e);
+    if(pin){ e.stopPropagation(); openNotePinElement(pin); return; }
+    goNext();
+  });
+  $("nav-prev").addEventListener("click", function(e){
+    if(Date.now() < suppressClickUntil) return;
+    var pin = findNotePinAtPoint(e);
+    if(pin){ e.stopPropagation(); openNotePinElement(pin); return; }
+    goPrev();
+  });
   document.addEventListener("keydown", function(e){
     if(modalOpen || !$("view-viewer").classList.contains("active") || $("search-overlay").classList.contains("active") || $("toc-overlay").classList.contains("active")) return;
     var tag = e.target && e.target.tagName;
@@ -1431,6 +1839,8 @@
       lastTap = null;
       return;
     }
+    // 付箋ピンのタップはダブルタップ判定から除外
+    if(findNotePinAtPoint(e) || findNotePinAtPoint(t)){ lastTap = null; return; }
     // ダブルタップ: 拡大しているときだけ等倍に戻す(拡大はしない)
     var now = Date.now();
     if(lastTap && now - lastTap.t < 320 && Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < 30){
@@ -1478,6 +1888,7 @@
   }
   function setSelectMode(v){
     if(selectMode === v) return;
+    if(v) setNoteMode(false);
     selectMode = v;
     $("select-btn").classList.toggle("active", v);
     pageArea.classList.toggle("selecting", v);
@@ -1562,11 +1973,409 @@
     pageArea.classList.toggle("fullscreen", v);
   }
   pageArea.addEventListener("click", function(e){
+    var pinBtn = findNotePinAtPoint(e);
+    if(pinBtn){
+      e.stopPropagation();
+      openNotePinElement(pinBtn);
+      return;
+    }
+    if(noteMode){
+      if(Date.now() < suppressClickUntil) return;
+      var pgBox = e.target && e.target.closest ? e.target.closest(".pg") : null;
+      if(!pgBox) return;
+      var rect = pgBox.getBoundingClientRect();
+      if(rect.width <= 0 || rect.height <= 0) return;
+      var rx = (e.clientX - rect.left) / rect.width;
+      var ry = (e.clientY - rect.top) / rect.height;
+      var pgNum = Number(pgBox.dataset.page) || pageAnchor;
+      setNoteMode(false);
+      openStickyNoteModal({ page: pgNum, x: rx, y: ry, color: "yellow", memo: "" });
+      return;
+    }
     if(e.target.closest(".nav-zone")) return;
     if(selectMode) return;
     if(Date.now() < suppressClickUntil) return;
     setUiHidden(!uiHidden);
   });
+
+  /* ---------- 付箋・しおり（PDF無改変・Firestore 2重キー同期） ---------- */
+  var noteMode = false;
+  var flashNoteId = null;
+
+  function setNoteMode(v){
+    if(noteMode === v) return;
+    if(v) setSelectMode(false);
+    noteMode = v;
+    var btn = $("note-mode-btn");
+    if(btn) btn.classList.toggle("active", v);
+    pageArea.classList.toggle("note-mode", v);
+    if(v) toast("付箋を貼りたい場所をタップしてください", 2500);
+  }
+  var noteModeBtn = $("note-mode-btn");
+  if(noteModeBtn) noteModeBtn.addEventListener("click", function(){ setNoteMode(!noteMode); });
+
+  function findNotePinAtPoint(ev){
+    if(!ev) return null;
+    if(ev.target && ev.target.closest){
+      var direct = ev.target.closest(".note-pin");
+      if(direct) return direct;
+    }
+    if(typeof document.elementsFromPoint === "function" && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)){
+      var els = document.elementsFromPoint(ev.clientX, ev.clientY) || [];
+      for(var i = 0; i < els.length; i++){
+        var el = els[i];
+        if(el && el.closest){
+          var pin = el.closest(".note-pin");
+          if(pin) return pin;
+        }
+      }
+    }
+    return null;
+  }
+
+  function openNotePinElement(pinBtn){
+    if(!pinBtn || !currentBook) return;
+    var nid = pinBtn.getAttribute("data-note-id");
+    var existing = getActiveNotesForBook(currentBook).filter(function(x){ return x.id === nid; })[0];
+    if(existing) openStickyNoteModal(existing);
+  }
+
+  function escapeAttrSelector(v){
+    var str = String(v || "");
+    if(typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(str);
+    return str.replace(/["\\]/g, "\\$&");
+  }
+
+  function getActiveNotesForBook(book){
+    if(!book || !Array.isArray(book.notes)) return [];
+    var drv = window.__digitalTextDrive;
+    if(drv && typeof drv.activeStickyNotes === "function"){
+      return drv.activeStickyNotes(book.notes);
+    }
+    return book.notes.filter(function(n){ return n && !n.deleted; })
+      .sort(function(a, b){ return (a.page - b.page) || (a.y - b.y); });
+  }
+
+  function renderNotePins(){
+    if(!currentBook) return;
+    var active = getActiveNotesForBook(currentBook);
+    var boxes = pageWrap.querySelectorAll(".pg[data-page]");
+    var flashedRendered = false;
+    for(var i = 0; i < boxes.length; i++){
+      var box = boxes[i];
+      var old = box.querySelector(".note-layer");
+      if(old) old.remove();
+      var pNum = Number(box.dataset.page);
+      var pageNotes = active.filter(function(n){ return n.page === pNum; });
+      if(!pageNotes.length) continue;
+      var layer = document.createElement("div");
+      layer.className = "note-layer";
+      for(var j = 0; j < pageNotes.length; j++){
+        var n = pageNotes[j];
+        var isFlash = Boolean(flashNoteId && flashNoteId === n.id);
+        if(isFlash) flashedRendered = true;
+        var pin = document.createElement("button");
+        pin.type = "button";
+        pin.className = "note-pin note-c-" + (n.color || "yellow") + (isFlash ? " flash" : "");
+        pin.style.left = (n.x * 100) + "%";
+        pin.style.top = (n.y * 100) + "%";
+        pin.setAttribute("data-note-id", n.id);
+        pin.setAttribute("aria-label", "付箋 p." + n.page + (n.memo ? " " + n.memo : ""));
+        pin.title = n.memo || ("p." + n.page + " の付箋");
+        pin.textContent = "✎";
+        layer.appendChild(pin);
+      }
+      box.appendChild(layer);
+    }
+    if(flashNoteId && flashedRendered){
+      var fid = flashNoteId;
+      flashNoteId = null;
+      setTimeout(function(){
+        var el = pageWrap.querySelector('.note-pin[data-note-id="' + escapeAttrSelector(fid) + '"]');
+        if(el) el.classList.remove("flash");
+      }, 1100);
+    }
+  }
+
+  var flushingPendingNotes = false;
+  var notesSyncEpochByBook = Object.create(null);
+  function getBookNotesEpoch(bookId){
+    return bookId ? (notesSyncEpochByBook[bookId] || 0) : 0;
+  }
+  function bumpBookNotesEpoch(bookId){
+    if(!bookId) return 0;
+    var next = (notesSyncEpochByBook[bookId] || 0) + 1;
+    notesSyncEpochByBook[bookId] = next;
+    return next;
+  }
+  function mergeNotesSafe(drv, a, b){
+    if(drv && typeof drv.mergeStickyNotes === "function"){
+      return drv.mergeStickyNotes(Array.isArray(a) ? a : [], Array.isArray(b) ? b : []);
+    }
+    return Array.isArray(a) ? a : (Array.isArray(b) ? b : []);
+  }
+
+  function flushPendingNotesSync(){
+    var drv = window.__digitalTextDrive;
+    if(flushingPendingNotes || !drv || typeof drv.saveBookNotesToCloud !== "function") return;
+    if(!drv.getCurrentAuthUser || !drv.getCurrentAuthUser()) return;
+    if(typeof drv.isNotesServerReady === "function" && !drv.isNotesServerReady()) return;
+    flushingPendingNotes = true;
+    dbAll("books").then(function(books){
+      var dirty = (books || []).filter(function(b){ return b && b.notesPendingSync; });
+      return dirty.reduce(function(chain, b){
+        return chain.then(function(){
+          var liveBook = (currentBook && currentBook.id === b.id) ? currentBook : b;
+          var myEpoch = getBookNotesEpoch(liveBook.id);
+          var localNotes = Array.isArray(liveBook.notes) ? liveBook.notes : [];
+          return drv.saveBookNotesToCloud(liveBook, localNotes).then(function(res){
+            if(res && res.ok){
+              var targetBook = (currentBook && currentBook.id === liveBook.id) ? currentBook : liveBook;
+              var curNotes = Array.isArray(targetBook.notes) ? targetBook.notes : localNotes;
+              var mergedAfter = Array.isArray(res.notes) ? mergeNotesSafe(drv, curNotes, res.notes) : curNotes;
+              targetBook.notes = mergedAfter;
+              if(getBookNotesEpoch(targetBook.id) === myEpoch){
+                targetBook.notesPendingSync = false;
+              }
+              if(currentBook && currentBook.id === targetBook.id){
+                renderNotePins();
+              }
+              return dbPut("books", targetBook).catch(dbFail);
+            }
+          }).catch(function(err){
+            console.error("flushPendingNotesSync failed:", liveBook.title, err);
+          });
+        });
+      }, Promise.resolve());
+    }).catch(dbFail).then(function(){
+      flushingPendingNotes = false;
+    });
+  }
+
+  function syncCurrentBookNotesWithCloud(){
+    var book = currentBook;
+    var drv = window.__digitalTextDrive;
+    if(!book || !drv || typeof drv.getRemoteNotesForBook !== "function") return;
+    if(!drv.getCurrentAuthUser || !drv.getCurrentAuthUser()) return;
+    var localNotes = Array.isArray(book.notes) ? book.notes : [];
+    var remoteNotes = drv.getRemoteNotesForBook(book);
+    if(!localNotes.length && !remoteNotes.length && !book.notesPendingSync) return;
+    var merged = drv.mergeStickyNotes(localNotes, remoteNotes);
+    var localSig = drv.notesSignature(localNotes);
+    var remoteSig = drv.notesSignature(remoteNotes);
+    var mergedSig = drv.notesSignature(merged);
+    if(mergedSig !== localSig){
+      book.notes = merged;
+      dbPut("books", book).catch(dbFail);
+      if(currentBook && currentBook.id === book.id) renderNotePins();
+    }
+    // 初回サーバースナップショット到着前はクラウド書き込みを行わず、ドキュメント分裂を防ぐ
+    var serverReady = typeof drv.isNotesServerReady === "function" ? drv.isNotesServerReady() : false;
+    if(serverReady && (mergedSig !== remoteSig || book.notesPendingSync) && typeof drv.saveBookNotesToCloud === "function"){
+      var myEpoch = getBookNotesEpoch(book.id);
+      drv.saveBookNotesToCloud(book, merged).then(function(res){
+        if(res && res.ok){
+          var mergedAfter = Array.isArray(res.notes) ? mergeNotesSafe(drv, book.notes, res.notes) : book.notes;
+          if(drv.notesSignature(mergedAfter) !== drv.notesSignature(book.notes)){
+            book.notes = mergedAfter;
+            if(currentBook && currentBook.id === book.id) renderNotePins();
+          }
+          if(getBookNotesEpoch(book.id) === myEpoch){
+            book.notesPendingSync = false;
+          }
+          dbPut("books", book).catch(dbFail);
+        } else if(mergedSig !== remoteSig){
+          book.notesPendingSync = true;
+          dbPut("books", book).catch(dbFail);
+        }
+      }).catch(function(err){
+        console.error("saveBookNotesToCloud failed:", err);
+        book.notesPendingSync = true;
+        dbPut("books", book).catch(dbFail);
+      });
+    }
+  }
+
+  function persistBookNotes(book, nextNotes){
+    var drv = window.__digitalTextDrive;
+    var remote = (drv && typeof drv.getRemoteNotesForBook === "function")
+      ? drv.getRemoteNotesForBook(book)
+      : [];
+    var merged = (drv && typeof drv.mergeStickyNotes === "function")
+      ? drv.mergeStickyNotes(nextNotes, remote)
+      : nextNotes;
+    var myEpoch = bumpBookNotesEpoch(book.id);
+    book.notes = merged;
+    book.notesPendingSync = true;
+    renderNotePins();
+    return dbPut("books", book).then(function(){
+      if(drv && drv.getCurrentAuthUser && drv.getCurrentAuthUser() && typeof drv.saveBookNotesToCloud === "function"){
+        return drv.saveBookNotesToCloud(book, merged).then(function(res){
+          if(res && res.ok){
+            var mergedAfter = Array.isArray(res.notes) ? mergeNotesSafe(drv, book.notes, res.notes) : book.notes;
+            if(typeof drv.notesSignature === "function"){
+              if(drv.notesSignature(mergedAfter) !== drv.notesSignature(book.notes)){
+                book.notes = mergedAfter;
+                if(currentBook && currentBook.id === book.id) renderNotePins();
+              }
+            }
+            if(getBookNotesEpoch(book.id) === myEpoch){
+              book.notesPendingSync = false;
+            }
+            return dbPut("books", book).catch(dbFail).then(function(){ return { ok: true, pending: false }; });
+          }
+          if(res && res.pending){
+            toast("端末に保存しました（オンライン復帰後に自動同期します）", 3000);
+            return { ok: false, pending: true };
+          }
+          return { ok: false, pending: false };
+        }).catch(function(err){
+          console.error("Firestore note save failed:", err);
+          toast("端末に保存しました（クラウド同期に失敗しました）", 3200);
+          return { ok: false, pending: true };
+        });
+      }
+      return { ok: true, pending: false };
+    }).catch(dbFail);
+  }
+
+  function openStickyNoteModal(target){
+    if(!currentBook) return;
+    var book = currentBook;
+    var isEdit = Boolean(target && target.id);
+    var selectedColor = (target && target.color) || "yellow";
+    var colors = [
+      { id: "yellow", label: "黄" },
+      { id: "pink", label: "ピンク" },
+      { id: "blue", label: "青" },
+      { id: "green", label: "緑" }
+    ];
+    var colorHtml = '<div class="note-colors">';
+    for(var i = 0; i < colors.length; i++){
+      var c = colors[i];
+      colorHtml += '<button type="button" class="note-color-btn note-c-' + c.id + (selectedColor === c.id ? " active" : "") + '" data-color="' + c.id + '" aria-label="' + c.label + '"></button>';
+    }
+    colorHtml += '</div>';
+    var body =
+      '<h2>' + (isEdit ? "付箋を編集" : "付箋を貼る") + '（p.' + escapeHtml(target.page) + '）</h2>' +
+      '<div class="field"><label>色</label>' + colorHtml + '</div>' +
+      '<div class="field"><label for="sn-memo">メモ（空でもしおりとして保存可）</label>' +
+      '<textarea id="sn-memo" class="note-textarea" maxlength="500" placeholder="論点メモ・確認ポイントなど">' + escapeHtml(target.memo || "") + '</textarea></div>' +
+      '<div class="modal-row" style="margin-bottom:10px;">' +
+      '<button class="modal-btn primary" id="sn-save">保存</button>' +
+      (isEdit ? '<button class="modal-btn danger" id="sn-del">削除</button>' : '') +
+      '</div>' +
+      '<button class="modal-btn plain block" id="sn-cancel">キャンセル</button>';
+
+    showModal(body, function(sheet, close){
+      var memoEl = sheet.querySelector("#sn-memo");
+      sheet.querySelector("#sn-cancel").addEventListener("click", close);
+      sheet.querySelectorAll(".note-color-btn").forEach(function(b){
+        b.addEventListener("click", function(){
+          selectedColor = b.getAttribute("data-color") || "yellow";
+          sheet.querySelectorAll(".note-color-btn").forEach(function(x){
+            x.classList.toggle("active", x === b);
+          });
+        });
+      });
+      sheet.querySelector("#sn-save").addEventListener("click", function(){
+        var drv = window.__digitalTextDrive;
+        var now = Date.now();
+        var list = Array.isArray(book.notes) ? book.notes.slice() : [];
+        var noteObj = {
+          id: isEdit ? target.id : ("n_" + now + "_" + Math.random().toString(36).slice(2, 8)),
+          page: target.page,
+          x: Math.round(Math.min(0.97, Math.max(0.03, Number(target.x) || 0.85)) * 1000) / 1000,
+          y: Math.round(Math.min(0.97, Math.max(0.03, Number(target.y) || 0.12)) * 1000) / 1000,
+          color: selectedColor,
+          memo: (memoEl.value || "").trim().slice(0, 500),
+          createdAt: isEdit && target.createdAt ? target.createdAt : now,
+          updatedAt: now,
+          deleted: false
+        };
+        var next = list.filter(function(x){ return x && x.id !== noteObj.id; });
+        next.push(noteObj);
+        if(drv && typeof drv.estimateNotesPayloadBytes === "function" && drv.MAX_NOTES_PAYLOAD_BYTES){
+          if(drv.estimateNotesPayloadBytes(next) > drv.MAX_NOTES_PAYLOAD_BYTES){
+            toast("この教材の付箋データ容量が上限に達しているため追加できません", 3200);
+            return;
+          }
+        }
+        close();
+        persistBookNotes(book, next).then(function(res){
+          if(!res || !res.pending){
+            toast(isEdit ? "付箋を更新しました" : "付箋を貼りました", 2000);
+          }
+        });
+      });
+      var delBtn = sheet.querySelector("#sn-del");
+      if(delBtn){
+        delBtn.addEventListener("click", function(){
+          var now = Date.now();
+          var list = Array.isArray(book.notes) ? book.notes.slice() : [];
+          var next = list.filter(function(x){ return x && x.id !== target.id; });
+          next.push({ id: target.id, deleted: true, updatedAt: now });
+          close();
+          persistBookNotes(book, next).then(function(){
+            toast("付箋を削除しました", 2000);
+          });
+        });
+      }
+    });
+  }
+
+  function openNotesListModal(){
+    if(!currentBook || !currentDoc) return;
+    var book = currentBook;
+    var active = getActiveNotesForBook(book);
+    var drv = window.__digitalTextDrive;
+    var synced = Boolean(drv && drv.getCurrentAuthUser && drv.getCurrentAuthUser());
+    var body =
+      '<h2>付箋一覧（' + active.length + '件）</h2>' +
+      '<p class="note">' + (synced ? "Firebase ログイン中：付箋は全端末で自動同期されます。" : "オフライン／ローカル保存中（Drive 設定でログインすると全端末へ自動同期されます）") + '</p>' +
+      '<button class="modal-btn primary block" id="nl-add-here">＋ 今のページ（p.' + pageAnchor + '）に付箋を追加</button>' +
+      '<div class="note-list" id="nl-list">';
+    if(!active.length){
+      body += '<p class="note">まだ付箋がありません。上の「付箋」ボタンからページ上の好きな場所をタップしても貼れます。</p>';
+    } else {
+      for(var i = 0; i < active.length; i++){
+        var n = active[i];
+        body +=
+          '<div class="note-list-item" data-note-id="' + escapeHtml(n.id) + '" data-page="' + n.page + '">' +
+          '<span class="note-list-dot note-c-' + escapeHtml(n.color || "yellow") + '"></span>' +
+          '<div class="note-list-body">' +
+          '<div class="note-list-pg">p.' + n.page + '</div>' +
+          '<div class="note-list-memo">' + escapeHtml(n.memo || "（しおり）") + '</div>' +
+          '</div></div>';
+      }
+    }
+    body += '</div><button class="modal-btn plain block" id="nl-close">閉じる</button>';
+
+    showModal(body, function(sheet, close){
+      sheet.querySelector("#nl-close").addEventListener("click", close);
+      sheet.querySelector("#nl-add-here").addEventListener("click", function(){
+        close();
+        openStickyNoteModal({ page: pageAnchor, x: 0.88, y: 0.12, color: "yellow", memo: "" });
+      });
+      sheet.querySelector("#nl-list").addEventListener("click", function(ev){
+        var row = ev.target && ev.target.closest ? ev.target.closest(".note-list-item") : null;
+        if(!row) return;
+        var p = Number(row.getAttribute("data-page"));
+        flashNoteId = row.getAttribute("data-note-id");
+        close();
+        if(p >= 1){
+          var alreadyShown = pageWrap.querySelector('.pg[data-page="' + p + '"]');
+          if(alreadyShown){
+            renderNotePins();
+          } else {
+            goTo(p);
+          }
+        }
+      });
+    });
+  }
+  var notesListBtn = $("notes-list-btn");
+  if(notesListBtn) notesListBtn.addEventListener("click", openNotesListModal);
 
   var resizeTimer = null, lastRenderW = 0, lastRenderH = 0, pendingResize = false;
   function isViewerObscured(){
@@ -1960,15 +2769,17 @@
         '<tr><td>データの保護</td><td>' + (p === true ? '有効' : p === false ? '無効(容量不足のとき消される可能性)' : '不明') + '</td></tr>' +
         '<tr><td>オフライン</td><td>' + (offline ? '準備完了' : '未準備') + '</td></tr>' +
         '</table>' +
+        '<button class="modal-btn primary block" id="ms-drive">Google Drive 自動同期の設定</button>' +
         '<button class="modal-btn plain block" id="ms-export">バックアップを書き出す</button>' +
         '<button class="modal-btn plain block" id="ms-import">バックアップを読み込む</button>' +
-        '<p class="note">バックアップに入るのは、書名・表示名・科目・タグ・最後に読んだページ・表示の設定だけです。PDFは入りません。機種変更のときは、新しい端末でPDFを追加し、このファイルを読み込んでください(順番はどちらが先でもかまいません)。</p>' +
+        '<p class="note">バックアップに入るのは、書名・表示名・科目・タグ・付箋・最後に読んだページ・表示の設定だけです。PDFは入りません。機種変更のときは、新しい端末でPDFを追加し、このファイルを読み込んでください(順番はどちらが先でもかまいません)。</p>' +
         '<button class="modal-btn plain" id="ms-close" style="width:100%;">閉じる</button>' +
-        '<div class="about"><div class="about-name">DIGITAL教材</div>' +
+        '<div class="about"><div class="about-name">DIGITALテキスト</div>' +
         '<div>バージョン ' + APP_VERSION + '</div>' +
         '<div>© 2026 taichi-tools</div></div>',
         function(sheet, close){
           sheet.querySelector("#ms-close").addEventListener("click", close);
+          sheet.querySelector("#ms-drive").addEventListener("click", function(){ close(); openDriveSettingsModal(); });
           sheet.querySelector("#ms-export").addEventListener("click", function(){ exportBackup(); });
           sheet.querySelector("#ms-import").addEventListener("click", function(){ close(); importInput.click(); });
         }
@@ -1985,6 +2796,7 @@
     if(typeof b.subject === "string" && b.subject.trim()) out.subject = b.subject.trim();
     var tags = normalizeTags(b.tags);
     if(tags.length) out.tags = tags;
+    if(Array.isArray(b.notes) && b.notes.length) out.notes = b.notes;
     return out;
   }
   function applyBackupFields(target, src){
@@ -2008,6 +2820,19 @@
       var tags = normalizeTags(src.tags.filter(function(t){ return typeof t === "string"; }));
       if(tags.length) target.tags = tags;
       else delete target.tags;
+    }
+    if(Array.isArray(src.notes) && src.notes.length){
+      var drv = window.__digitalTextDrive;
+      var curNotes = Array.isArray(target.notes) ? target.notes : [];
+      var prevSig = (drv && typeof drv.notesSignature === "function") ? drv.notesSignature(curNotes) : "";
+      var mergedNotes = (drv && typeof drv.mergeStickyNotes === "function")
+        ? drv.mergeStickyNotes(curNotes, src.notes)
+        : curNotes.concat(src.notes);
+      target.notes = mergedNotes;
+      var nextSig = (drv && typeof drv.notesSignature === "function") ? drv.notesSignature(mergedNotes) : "";
+      if(!prevSig || nextSig !== prevSig){
+        target.notesPendingSync = true;
+      }
     }
     return target;
   }
@@ -2190,6 +3015,31 @@
         return caches.open("share-inbox").then(function(c){ return c.delete(entry.key); }).catch(function(){});
       });
       return;
+    }
+    var dlParams = new URLSearchParams(location.search);
+    var dlDoc = (dlParams.get("doc") || "").trim();
+    var dlPageRaw = Number(dlParams.get("page"));
+    var dlPage = (Number.isInteger(dlPageRaw) && dlPageRaw >= 1) ? dlPageRaw : null;
+    if(dlDoc){
+      return dbAll("books").then(function(books){
+        var target = books.filter(function(b){ return b.driveFileId === dlDoc || b.id === dlDoc; })[0];
+        if(target){
+          try{
+            var cleanUrl = new URL(location.href);
+            cleanUrl.searchParams.delete("doc");
+            cleanUrl.searchParams.delete("page");
+            var qs = cleanUrl.searchParams.toString();
+            history.replaceState(history.state, "", cleanUrl.pathname + (qs ? "?" + qs : "") + cleanUrl.hash);
+          }catch(e){}
+          if(dlPage && dlPage <= (target.numPages || dlPage)){
+            target.lastPage = dlPage;
+            return tx("books", "readwrite", function(t){ t.objectStore("books").put(target); }).then(function(){ openBook(target.id); });
+          }
+          openBook(target.id);
+        } else {
+          toast("指定された教材が端末にありません。Drive 同期を実行してください。", 4000);
+        }
+      });
     }
     var reopen = null;
     try{ reopen = sessionStorage.getItem("bunko-reopen"); sessionStorage.removeItem("bunko-reopen"); }catch(e){}

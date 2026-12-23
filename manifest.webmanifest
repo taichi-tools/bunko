@@ -1,6 +1,6 @@
 {
-  "name": "DIGITAL教材",
-  "short_name": "DIGITAL教材",
+  "name": "DIGITALテキスト",
+  "short_name": "DIGITALテキスト",
   "description": "予備校テキスト用のPDFビューア",
   "lang": "ja",
   "start_url": "./",
