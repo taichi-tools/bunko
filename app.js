@@ -1,7 +1,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "0.13.4";
+  var APP_VERSION = "0.13.5";
   var INDEX_VERSION = 2;          // 索引の作り方を変えたら上げる(古い索引は作り直す)
   var MAX_HITS = 1000;
 
@@ -2236,7 +2236,10 @@
         });
       }
       return { ok: true, pending: false };
-    }).catch(dbFail);
+    }).catch(function(err){
+      dbFail(err);
+      return { ok: false, pending: false };
+    });
   }
 
   function openStickyNoteModal(target){
@@ -2825,9 +2828,13 @@
       var drv = window.__digitalTextDrive;
       var curNotes = Array.isArray(target.notes) ? target.notes : [];
       var prevSig = (drv && typeof drv.notesSignature === "function") ? drv.notesSignature(curNotes) : "";
+      var cleanIncoming = src.notes.filter(function(n){ return n && typeof n === "object" && typeof n.id === "string" && n.id.trim(); });
+      if(drv && typeof drv.normalizeStickyNote === "function"){
+        cleanIncoming = cleanIncoming.map(function(n){ return drv.normalizeStickyNote(n); }).filter(Boolean);
+      }
       var mergedNotes = (drv && typeof drv.mergeStickyNotes === "function")
-        ? drv.mergeStickyNotes(curNotes, src.notes)
-        : curNotes.concat(src.notes);
+        ? drv.mergeStickyNotes(curNotes, cleanIncoming)
+        : curNotes.concat(cleanIncoming);
       target.notes = mergedNotes;
       var nextSig = (drv && typeof drv.notesSignature === "function") ? drv.notesSignature(mergedNotes) : "";
       if(!prevSig || nextSig !== prevSig){
