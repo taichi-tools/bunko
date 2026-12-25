@@ -1,7 +1,7 @@
 (function(){
   "use strict";
 
-  var APP_VERSION = "0.13.5";
+  var APP_VERSION = "0.13.6";
   var INDEX_VERSION = 2;          // 索引の作り方を変えたら上げる(古い索引は作り直す)
   var MAX_HITS = 1000;
 
@@ -167,10 +167,20 @@
   function lsGet(k, d){ try{ var v = localStorage.getItem(k); return v === null ? d : v; }catch(e){ return d; } }
   function lsSet(k, v){ try{ localStorage.setItem(k, v); }catch(e){} }
 
+  var THEME_ICONS = {
+    system: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>',
+    light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    dark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+  };
+  var THEME_LABELS = { system: "表示モード: 端末に合わせる", light: "表示モード: ライト", dark: "表示モード: ダーク" };
   function applyTheme(pref){
     if(pref === "system") document.documentElement.removeAttribute("data-theme");
     else document.documentElement.setAttribute("data-theme", pref);
-    $("theme-toggle").textContent = pref === "system" ? "🌓" : (pref === "light" ? "☀️" : "🌙");
+    var tBtn = $("theme-toggle");
+    tBtn.innerHTML = THEME_ICONS[pref] || THEME_ICONS.system;
+    var tLabel = THEME_LABELS[pref] || THEME_LABELS.system;
+    tBtn.title = tLabel;
+    tBtn.setAttribute("aria-label", tLabel);
     setTimeout(function(){
       var bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-page").trim();
       if(bg) $("theme-color-meta").setAttribute("content", bg);
@@ -449,10 +459,16 @@
   $("filter-btn").addEventListener("click", openFilterSheet);
 
   var shelfMode = lsGet("bunko-shelf-mode", "recent");
+  var MODE_ICONS = {
+    recent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    subject: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>'
+  };
   function updateModeBtn(){
     var b = $("mode-btn");
-    b.textContent = shelfMode === "subject" ? "🕘" : "🗂";
-    b.title = shelfMode === "subject" ? "最近読んだ順にする" : "科目ごとにする";
+    b.innerHTML = shelfMode === "subject" ? MODE_ICONS.recent : MODE_ICONS.subject;
+    var label = shelfMode === "subject" ? "最近読んだ順にする" : "科目ごとにする";
+    b.title = label;
+    b.setAttribute("aria-label", label);
   }
   $("mode-btn").addEventListener("click", function(){
     shelfMode = shelfMode === "subject" ? "recent" : "subject";
@@ -502,7 +518,7 @@
         var pct = (b.numPages && b.lastPage) ? Math.min(100, Math.round((b.lastPage / b.numPages) * 100)) : 0;
         var label = !b.numPages ? "読み込み失敗" : (b.lastOpenedAt ? "p." + b.lastPage + " / " + b.numPages : "全" + b.numPages + "ページ");
         var noteCount = getActiveNotesForBook(b).length;
-        var noteBadge = noteCount > 0 ? '<span class="book-note-badge" title="付箋 ' + noteCount + '件">📌 ' + noteCount + '</span>' : '';
+        var noteBadge = noteCount > 0 ? '<span class="book-note-badge" title="付箋 ' + noteCount + '件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.5 3H8.5L7 9l-3 3v2h7v7l1 1 1-1v-7h7v-2l-3-3-1.5-6z"/></svg>' + noteCount + '</span>' : '';
         el.innerHTML =
           '<div class="cover" style="background:var(--spine-' + (b.color || 1) + ')"></div>' +
           '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
@@ -943,7 +959,7 @@
     });
   }
 
-  var driveSyncBusy = false;
+  var driveSyncPromise = null;
   function triggerDriveSync(){
     var drv = window.__digitalTextDrive;
     if(!drv){ toast("Drive同期モジュールの読み込み中です", 2500); return Promise.resolve(); }
@@ -958,12 +974,17 @@
 
   function runDriveSyncNow(onAfter){
     var drv = window.__digitalTextDrive;
-    if(driveSyncBusy){ toast("一覧を更新中です…", 2000); return Promise.resolve(); }
-    driveSyncBusy = true;
+    if(driveSyncPromise){
+      toast("一覧を更新中です…", 2000);
+      return driveSyncPromise.then(function(res){
+        if(res && typeof onAfter === "function") onAfter(res);
+        return res;
+      });
+    }
     var btn = $("sync-drive-btn");
     if(btn) btn.disabled = true;
     requestPersist();
-    return drv.runDriveSync({
+    driveSyncPromise = drv.runDriveSync({
       getLocalBooks: function(){ return dbAll("books"); },
       upsertFromDrive: upsertBookFromDrive,
       linkLocalBook: function(localBook, remote){
@@ -983,24 +1004,31 @@
         if(res.updated) msg += " / 保存済み更新 " + res.updated + "件";
         if(res.failed) msg += " / 更新失敗 " + res.failed + "件";
         toast(msg, 4000);
-        if(typeof onAfter === "function") onAfter(res);
+        return res;
       });
     }).catch(function(err){
       toast(err && err.message ? err.message : "Drive の一覧取得に失敗しました", 4500);
+      return null;
     }).finally(function(){
-      driveSyncBusy = false;
+      driveSyncPromise = null;
       if(btn) btn.disabled = false;
+    });
+    return driveSyncPromise.then(function(res){
+      if(res && typeof onAfter === "function") onAfter(res);
+      return res;
     });
   }
 
-  function openDriveBrowserModal(){
+  function openDriveBrowserModal(opts){
+    opts = opts || {};
     var drv = window.__digitalTextDrive;
     if(!drv){ toast("Drive同期モジュールの読み込み中です", 2500); return; }
     var cached = typeof drv.getCachedCatalog === "function" ? drv.getCachedCatalog() : { items: [], syncedAt: "" };
     var catalogItems = cached.items || [];
     var syncedAt = cached.syncedAt || drv.getLastSyncAt() || "";
-    var filterQuery = "";
+    var filterQuery = typeof opts.initialQuery === "string" ? opts.initialQuery : "";
     var activeDownloads = {};
+    var isRefreshing = false;
 
     var body =
       '<h2>Google Drive から教材を選ぶ</h2>' +
@@ -1019,6 +1047,7 @@
       var searchEl = sheet.querySelector("#db-search");
       var refreshBtn = sheet.querySelector("#db-refresh");
       var closed = false;
+      function isClosed(){ return closed || sheet.isConnected === false; }
 
       function closeModal(){ closed = true; close(); }
       sheet.querySelector("#db-close").addEventListener("click", closeModal);
@@ -1028,9 +1057,9 @@
       });
 
       function renderCatalog(){
-        if(closed) return Promise.resolve();
+        if(isClosed()) return Promise.resolve();
         return dbAll("books").then(function(localBooks){
-          if(closed) return;
+          if(isClosed()) return;
           var downloadedCount = 0;
           var byId = {};
           for(var i = 0; i < localBooks.length; i++){
@@ -1045,9 +1074,10 @@
 
           var groups = drv.groupRemoteCatalog(catalogItems, localBooks, filterQuery);
           if(!groups.length){
-            listEl.innerHTML = '<p class="note">' +
-              (catalogItems.length ? "条件に一致する教材がありません。" : "一覧を読み込んでいます…") +
-              '</p>';
+            var emptyMsg = isRefreshing
+              ? "一覧を読み込んでいます…"
+              : (catalogItems.length ? "条件に一致する教材がありません。" : "Drive フォルダに PDF が見つかりません。「更新」で再取得できます。");
+            listEl.innerHTML = '<p class="note">' + emptyMsg + '</p>';
             return;
           }
           var html = "";
@@ -1060,12 +1090,17 @@
               var metaParts = [];
               if(it.folderPath && it.folderPath !== it.groupName) metaParts.push(it.folderPath);
               if(it.sizeText) metaParts.push(it.sizeText);
-              if(it.downloaded) metaParts.push(it.needsUpdate ? "更新あり" : "保存済み");
+              var metaHtml = metaParts.length ? '<span>' + escapeHtml(metaParts.join(" ・ ")) + '</span>' : '';
+              if(it.downloaded){
+                metaHtml += it.needsUpdate
+                  ? '<span class="drive-badge update">更新あり</span>'
+                  : '<span class="drive-badge saved">保存済み</span>';
+              }
               html +=
                 '<div class="drive-item" data-drive-id="' + escapeHtml(it.id) + '">' +
                 '<div class="drive-item-info">' +
                 '<div class="drive-item-title">' + escapeHtml(it.displayName) + '</div>' +
-                '<div class="drive-item-meta">' + escapeHtml(metaParts.join(" ・ ")) + '</div>' +
+                '<div class="drive-item-meta">' + metaHtml + '</div>' +
                 '</div>' +
                 '<div class="drive-item-actions">';
               if(it.downloaded){
@@ -1114,7 +1149,7 @@
               function(cSheet, cClose){
                 cSheet.querySelector("#drv-del-cancel").addEventListener("click", function(){
                   cClose();
-                  openDriveBrowserModal();
+                  openDriveBrowserModal({ initialQuery: filterQuery });
                 });
                 var goBtn = cSheet.querySelector("#drv-del-go");
                 goBtn.addEventListener("click", function(){
@@ -1129,7 +1164,7 @@
                     toast("この端末から削除しました（Drive の元ファイルは残ります）", 3000);
                     return renderShelf();
                   }).then(function(){
-                    openDriveBrowserModal();
+                    openDriveBrowserModal({ initialQuery: filterQuery });
                   }).catch(function(err){
                     goBtn.disabled = false;
                     toast("削除に失敗しました: " + (err && err.message ? err.message : ""), 3500);
@@ -1171,21 +1206,30 @@
       });
 
       function doRefresh(){
+        isRefreshing = true;
         refreshBtn.disabled = true;
+        if(!catalogItems.length) renderCatalog();
         runDriveSyncNow(function(res){
           if(res && Array.isArray(res.catalog)){
             catalogItems = res.catalog;
             syncedAt = res.syncedAt || syncedAt;
           }
-          if(!closed) renderCatalog();
         }).finally(function(){
-          if(!closed) refreshBtn.disabled = false;
+          isRefreshing = false;
+          if(!isClosed()){
+            refreshBtn.disabled = false;
+            renderCatalog();
+          }
         });
       }
 
+      if(filterQuery) searchEl.value = filterQuery;
       refreshBtn.addEventListener("click", doRefresh);
+      var shouldAuto = typeof drv.shouldAutoRefreshCatalog === "function"
+        ? drv.shouldAutoRefreshCatalog(cached, { forceRefresh: Boolean(opts.forceRefresh) })
+        : (Boolean(opts.forceRefresh) || catalogItems.length === 0);
       renderCatalog();
-      doRefresh();
+      if(shouldAuto) doRefresh();
     });
   }
 

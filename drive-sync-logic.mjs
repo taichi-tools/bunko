@@ -1,6 +1,16 @@
 // drive-sync-logic.mjs — DIGITALテキストの Google Drive 一覧同期・選択ダウンロード・ディープリンクの純粋ロジック
 
 /**
+ * キャッシュ済みカタログがあるときにモーダル表示ごとの自動フル走査をスキップするか判定する。
+ * キャッシュが空（初回）、または明示的に forceRefresh が指定されたときだけ自動取得する。
+ */
+export function shouldAutoRefreshCatalog(cachedCatalog, { forceRefresh = false } = {}) {
+  if (forceRefresh) return true;
+  if (!cachedCatalog || !Array.isArray(cachedCatalog.items)) return true;
+  return cachedCatalog.items.length === 0;
+}
+
+/**
  * Drive 上のPDF一覧とローカル本棚の books 配列を比較し、追加・更新・スキップに分類する。
  */
 export function planDriveSyncDiff(remotePdfs, localBooks) {

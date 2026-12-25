@@ -37,6 +37,7 @@ import {
   planDownloadedUpdates,
   planDriveSyncDiff,
   planLocalDriveLinks,
+  shouldAutoRefreshCatalog,
 } from "./drive-sync-logic.mjs";
 
 export const ISSUE_DRIVE_TOKEN_URL =
@@ -50,7 +51,7 @@ const CATALOG_STORAGE_KEY = "digital-text-drive-catalog";
 const DRIVE_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
 const PREFERRED_ROOT_NAMES = ["27年目標テキスト", "DIGITALテキスト", "Bunko"];
 
-export { formatFileSize, groupRemoteCatalog, parseDeepLinkParams, planDownloadedUpdates, planDriveSyncDiff, planLocalDriveLinks };
+export { formatFileSize, groupRemoteCatalog, parseDeepLinkParams, planDownloadedUpdates, planDriveSyncDiff, planLocalDriveLinks, shouldAutoRefreshCatalog };
 
 // ---- ブラウザ実行用コントローラ ----
 
@@ -642,6 +643,7 @@ if (typeof window !== "undefined") {
     groupRemoteCatalog,
     formatFileSize,
     parseDeepLinkParams,
+    shouldAutoRefreshCatalog,
     NOTE_COLORS,
     MAX_NOTES_PAYLOAD_BYTES,
     makeNoteDocId,
